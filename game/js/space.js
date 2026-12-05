@@ -55,9 +55,17 @@ export class SpaceController {
     this.scanningBodyId = null;
     this.manualScanHold = false;
     this.solarFlare = { active: false, phase: 'IDLE', timer: 15, radius: 0, hit: false };
+    this.ship.roll = 0;
+    this.ship.pitch = 0;
+    this.ship.yawRate = 0;
+    this.ship.speed = 0;
 
     const first = system.bodies[0];
-    const firstIncomplete = system.bodies.find((b) => !this.game.isBodyComplete || !this.game.isBodyComplete(b)) || first;
+    const relays = (this.game.state && this.game.state.relaysDecoded) || [];
+    const mainTarget = (relays.length >= 5 && system.bodies.find((b) => b.kind === 'GATE'))
+      || system.bodies.find((b) => b.kind === 'RELAY' && !relays.includes(b.relayIndex))
+      || system.bodies.find((b) => !this.game.isBodyComplete || !this.game.isBodyComplete(b))
+      || first;
     if (spawnNearBody && first) {
       // Position ASTRALIS-IV gracefully right near the first planet so the player sees ship + planet + star immediately!
       this.ship.x = first.x - 135;
@@ -65,14 +73,14 @@ export class SpaceController {
       this.ship.vx = 0;
       this.ship.vy = 0;
       this.ship.angle = Math.atan2(first.y - this.ship.y, first.x - this.ship.x);
-      this.selectedBodyId = firstIncomplete ? firstIncomplete.id : first.id;
+      this.selectedBodyId = mainTarget ? mainTarget.id : first.id;
     } else {
       this.ship.x = -320;
       this.ship.y = 260;
       this.ship.vx = 0;
       this.ship.vy = 0;
       this.ship.angle = -0.5;
-      this.selectedBodyId = firstIncomplete ? firstIncomplete.id : (system.bodies[0]?.id || null);
+      this.selectedBodyId = mainTarget ? mainTarget.id : (system.bodies[0]?.id || null);
     }
     this.camera.x = this.ship.x + 30;
     this.camera.y = this.ship.y - 15;
@@ -292,7 +300,7 @@ export class SpaceController {
 
       if (yawInput !== 0) {
         this.ship.yawRate = lerp(this.ship.yawRate, yawInput * 1.85, Math.min(1, dt * 7.5));
-        targetRoll = yawInput * 0.22;
+        targetRoll = yawInput * 0.26;
       } else {
         this.ship.yawRate = lerp(this.ship.yawRate, 0, Math.min(1, dt * 8));
       }

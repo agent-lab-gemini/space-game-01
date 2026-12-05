@@ -124,13 +124,29 @@ export class UIManager {
     });
 
     if (this.el.btnView) {
-      this.el.btnView.addEventListener('click', () => this.game.toggleViewMode());
+      this.el.btnView.addEventListener('click', () => {
+        this.el.btnView.blur();
+        this.game.toggleViewMode();
+      });
     }
-    this.el.btnMap.addEventListener('click', () => this.game.toggleModal('STARMAP'));
-    this.el.btnRefit.addEventListener('click', () => this.game.toggleModal('REFIT'));
-    this.el.btnCodex.addEventListener('click', () => this.game.toggleModal('CODEX'));
-    this.el.btnOpenCodexLog.addEventListener('click', () => this.game.toggleModal('CODEX'));
+    this.el.btnMap.addEventListener('click', () => {
+      this.el.btnMap.blur();
+      this.game.toggleModal('STARMAP');
+    });
+    this.el.btnRefit.addEventListener('click', () => {
+      this.el.btnRefit.blur();
+      this.game.toggleModal('REFIT');
+    });
+    this.el.btnCodex.addEventListener('click', () => {
+      this.el.btnCodex.blur();
+      this.game.toggleModal('CODEX');
+    });
+    this.el.btnOpenCodexLog.addEventListener('click', () => {
+      this.el.btnOpenCodexLog.blur();
+      this.game.toggleModal('CODEX');
+    });
     this.el.btnMute.addEventListener('click', () => {
+      this.el.btnMute.blur();
       this.game.audio.unlock();
       const muted = this.game.audio.toggleMute();
       this.el.btnMute.textContent = muted ? 'SFX: OFF' : 'SFX: ON';
@@ -138,21 +154,24 @@ export class UIManager {
     });
 
     this.el.btnCycleTarget.addEventListener('click', () => {
+      this.el.btnCycleTarget.blur();
       if (this.game.mode === 'SPACE') this.game.space.cycleTarget();
     });
 
     if (this.el.btnObjFocus) {
       this.el.btnObjFocus.addEventListener('click', () => {
+        this.el.btnObjFocus.blur();
         const obj = this.game.getActiveObjective();
         this.game.audio.unlock();
         this.game.audio.playClick();
         if (this.game.mode === 'SPACE') {
           if (obj.nextHopSystem || obj.actionLabel === 'STAR MAP [M]') {
             this.game.toggleModal('STARMAP');
-            if (obj.nextHopSystem) {
-              this.selectedMapSystemId = obj.nextHopSystem.id;
+            const focusSys = obj.nextHopSystem || obj.targetSystem;
+            if (focusSys) {
+              this.selectedMapSystemId = focusSys.id;
               this.renderStarMap();
-              this._renderStarMapDossier(obj.nextHopSystem);
+              this._renderStarMapDossier(focusSys);
             }
           } else if (obj.targetBody) {
             const b = obj.targetBody;
@@ -251,9 +270,12 @@ export class UIManager {
     this.el.endingModal.classList.toggle('hidden', mode !== 'VICTORY' && mode !== 'GAMEOVER');
 
     if (mode === 'STARMAP') {
-      this.selectedMapSystemId = this.game.currentSystem.id;
+      const obj = this.game.getActiveObjective ? this.game.getActiveObjective() : null;
+      const focusSys = (obj && (obj.nextHopSystem || (obj.targetSystem && obj.targetSystem.id !== this.game.currentSystem.id ? obj.targetSystem : null)))
+        || this.game.currentSystem;
+      this.selectedMapSystemId = focusSys.id;
       this.renderStarMap();
-      this._renderStarMapDossier(this.game.currentSystem);
+      this._renderStarMapDossier(focusSys);
     } else if (mode === 'REFIT') {
       this.renderRefitModal();
     } else if (mode === 'CODEX') {
@@ -530,10 +552,30 @@ export class UIManager {
       }
     }
 
-    // Star nodes
+    // Star nodes & highlighted objective hyperlane route
     const obj = this.game.getActiveObjective ? this.game.getActiveObjective() : null;
-    const objTargetSysId = obj && obj.targetSystem ? obj.targetSystem.id : -1;
-    const objNextHopId = obj && obj.nextHopSystem ? obj.nextHopSystem.id : -1;
+    const objTargetSysId = obj && obj.targetSystem && obj.targetSystem.id !== cur.id ? obj.targetSystem.id : -1;
+    const objNextHopId = obj && obj.nextHopSystem && obj.nextHopSystem.id !== cur.id ? obj.nextHopSystem.id : -1;
+    const routeIds = (obj && obj.routeIds && obj.routeIds.length > 1) ? obj.routeIds : [];
+
+    if (routeIds.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = obj && obj.accent ? obj.accent : '#ffd66b';
+      ctx.lineWidth = 3.2;
+      ctx.setLineDash([8, 6]);
+      ctx.shadowColor = obj && obj.accent ? obj.accent : '#ffd66b';
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      for (let i = 0; i < routeIds.length; i++) {
+        const rs = systems[routeIds[i]];
+        if (!rs) continue;
+        if (i === 0) ctx.moveTo(rs.mapX * w, rs.mapY * h);
+        else ctx.lineTo(rs.mapX * w, rs.mapY * h);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
     for (const s of systems) {
       const sx = s.mapX * w;
       const sy = s.mapY * h;
@@ -545,23 +587,45 @@ export class UIManager {
       const relayDone = s.hasRelay && this.game.state.relaysDecoded.includes(s.relayIndex);
 
       // Glow
-      const g = ctx.createRadialGradient(sx, sy, 2, sx, sy, isCur ? 26 : 16);
+      const g = ctx.createRadialGradient(sx, sy, 2, sx, sy, isCur || isObjTarget ? 28 : 16);
       g.addColorStop(0, s.star.mid);
       g.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = g;
       ctx.beginPath();
-      ctx.arc(sx, sy, isCur ? 26 : 16, 0, Math.PI * 2);
+      ctx.arc(sx, sy, isCur || isObjTarget ? 28 : 16, 0, Math.PI * 2);
       ctx.fill();
 
-      // Objective / next-hop navigation ring
+      // Objective / next-hop navigation ring & badge
       if (isObjTarget || isNextHop) {
         ctx.save();
-        ctx.strokeStyle = isObjTarget ? '#ffd66b' : '#c485ff';
-        ctx.lineWidth = 2;
-        ctx.setLineDash([4, 3]);
+        const badgeCol = isObjTarget ? '#ffd66b' : '#c485ff';
+        ctx.strokeStyle = badgeCol;
+        ctx.lineWidth = 2.4;
+        ctx.shadowColor = badgeCol;
+        ctx.shadowBlur = 10;
+        ctx.setLineDash([5, 3]);
         ctx.beginPath();
-        ctx.arc(sx, sy, 19, 0, Math.PI * 2);
+        ctx.arc(sx, sy, isObjTarget ? 22 : 19, 0, Math.PI * 2);
         ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.shadowBlur = 0;
+
+        const tagText = isObjTarget
+          ? (s.hasGate ? 'FINAL GATE' : 'TARGET RELAY')
+          : 'NEXT JUMP';
+        ctx.font = '700 8.5px ui-monospace, monospace';
+        const tw = ctx.measureText(tagText).width + 10;
+        ctx.fillStyle = 'rgba(6, 12, 26, 0.92)';
+        ctx.strokeStyle = badgeCol;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(sx - tw * 0.5, sy - 36, tw, 15, 4);
+        else ctx.rect(sx - tw * 0.5, sy - 36, tw, 15);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = badgeCol;
+        ctx.textAlign = 'center';
+        ctx.fillText(tagText, sx, sy - 25.5);
         ctx.restore();
       }
 
@@ -825,6 +889,7 @@ export class UIManager {
           body.encounterResolved = true;
           body.scanned = true;
           body.scanProgress = 1;
+          body.completed = true;
           const nextObj = this.game.getActiveObjective();
           if (nextObj && nextObj.targetBody && nextObj.targetBody.id !== body.id) {
             this.game.space.selectedBodyId = nextObj.targetBody.id;
@@ -890,9 +955,11 @@ export class UIManager {
       unlockRelay: (idx) => {
         if (!game.state.relaysDecoded.includes(idx)) {
           game.state.relaysDecoded.push(idx);
+          // Relay resonance capacitor tops off jump fuel so main-quest routing never stalls
+          game.state.resources.fuel = Math.min(stats.maxFuel, game.state.resources.fuel + 40);
           game.audio.playRelayChime();
           const n = game.state.relaysDecoded.length;
-          this.showToast(`Harmonic Relay ${n}/5 Decoded!`, n >= 5 ? 'Silent Reach Gate in Aethelgard Terminus is UNLOCKED!' : 'Navigation harmonic synchronized.', 'violet');
+          this.showToast(`Harmonic Relay ${n}/5 Decoded!`, n >= 5 ? 'Silent Reach Gate in Aethelgard Terminus is UNLOCKED!' : 'Navigation harmonic synchronized · +40 Fuel.', 'violet');
           game.logEvent(`Decoded Harmonic Relay #${idx + 1} (${n}/5 complete).`, 'RELAY');
         }
       },

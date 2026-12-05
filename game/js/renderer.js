@@ -1,30 +1,35 @@
-// Procedural HTML5 Canvas 2D renderer for Space Mode, offscreen-baked planets, volumetric nebulae, and Tactical Minimap.
+// Procedural HTML5 Canvas 2D renderer for Space Mode (Orbital & True 3D Cockpit), offscreen-baked planets, volumetric nebulae, and Tactical Minimap.
 
-import { mulberry32, Noise2D, hexToRgb, rgbToCss, clamp, lerp } from './rng.js';
+import { mulberry32, Noise2D, hexToRgb, rgbToCss, clamp, lerp, angleDiff, wrapAngle } from './rng.js';
 import { BIOMES } from './galaxy.js';
+import { getComputedStats } from './upgrades.js';
 
 export class SpaceRenderer {
   constructor() {
     this.planetCache = new Map();
+    this.moonCache = new Map();
     this.nebulaCache = new Map();
     this.starLayers = this._buildStarLayers();
+    this.fgDustLayer = this._buildForegroundDust();
+    this.skyboxStars3D = this._buildSkyboxStars3D();
+    this.streamStars3D = this._buildStreamStars3D();
   }
 
   _buildStarLayers() {
     const rng = mulberry32(991042);
     const colors = ['#ffffff', '#d9eeff', '#bfe3ff', '#fff0cf', '#ffd3a8', '#b8d4ff'];
     const layers = [
-      { parallax: 0.06, stars: [] },
-      { parallax: 0.14, stars: [] },
-      { parallax: 0.28, stars: [] },
+      { parallax: 0.05, stars: [] },
+      { parallax: 0.13, stars: [] },
+      { parallax: 0.27, stars: [] },
     ];
-    const counts = [210, 140, 85];
+    const counts = [220, 145, 90];
     for (let l = 0; l < layers.length; l++) {
       for (let i = 0; i < counts[l]; i++) {
         layers[l].stars.push({
           x: rng() * 2400,
           y: rng() * 1600,
-          r: l === 0 ? 0.6 + rng() * 0.9 : l === 1 ? 0.9 + rng() * 1.2 : 1.1 + rng() * 1.6,
+          r: l === 0 ? 0.6 + rng() * 0.9 : l === 1 ? 0.9 + rng() * 1.2 : 1.1 + rng() * 1.65,
           alpha: 0.35 + rng() * 0.65,
           phase: rng() * Math.PI * 2,
           speed: 0.8 + rng() * 2.2,
@@ -33,6 +38,65 @@ export class SpaceRenderer {
       }
     }
     return layers;
+  }
+
+  _buildForegroundDust() {
+    const rng = mulberry32(441923);
+    const motes = [];
+    for (let i = 0; i < 42; i++) {
+      motes.push({
+        x: rng() * 2400,
+        y: rng() * 1600,
+        r: 1.0 + rng() * 1.9,
+        alpha: 0.12 + rng() * 0.18,
+        color: rng() < 0.5 ? '#8ce8ff' : '#d8c8ff',
+      });
+    }
+    return motes;
+  }
+
+  _buildSkyboxStars3D() {
+    const rng = mulberry32(731099);
+    const colors = ['#ffffff', '#e0f2ff', '#b8ddff', '#fff1d0', '#ffd0a4', '#d9c2ff'];
+    const stars = [];
+    for (let i = 0; i < 440; i++) {
+      const az = rng() * Math.PI * 2;
+      // Concentrate ~45% of stars gently along a tilted galactic band
+      const inBand = i < 200;
+      const el = inBand
+        ? (rng() - 0.5) * 0.42 + Math.sin(az + 0.8) * 0.28
+        : Math.asin(clamp((rng() * 2 - 1) * 0.96, -1, 1));
+      const ce = Math.cos(el);
+      stars.push({
+        x: Math.cos(az) * ce,
+        y: Math.sin(az) * ce,
+        z: Math.sin(el),
+        r: inBand ? 0.65 + rng() * 1.35 : 0.75 + rng() * 1.5,
+        alpha: 0.32 + rng() * 0.68,
+        phase: rng() * Math.PI * 2,
+        speed: 0.9 + rng() * 2.4,
+        color: colors[Math.floor(rng() * colors.length)],
+        bright: rng() < 0.12,
+      });
+    }
+    return stars;
+  }
+
+  _buildStreamStars3D() {
+    const rng = mulberry32(512881);
+    const colors = ['#e6f8ff', '#a8e6ff', '#ffffff', '#d8c6ff', '#ffe3be'];
+    const pts = [];
+    for (let i = 0; i < 185; i++) {
+      pts.push({
+        ox: rng() * 1200,
+        oy: rng() * 1200,
+        z: (rng() - 0.5) * 440,
+        r: 0.8 + rng() * 1.45,
+        alpha: 0.35 + rng() * 0.55,
+        color: colors[Math.floor(rng() * colors.length)],
+      });
+    }
+    return pts;
   }
 
   getNebulaCanvas(system) {
@@ -239,11 +303,15 @@ export class SpaceRenderer {
     const { space, currentSystem, time, warpAnim } = game;
     const cam = space.camera;
 
-    // 1. Pre-baked nebula backdrop with subtle drift
+    // 1. Pre-baked nebula backdrop with subtle 3D parallax drift
     const neb = this.getNebulaCanvas(currentSystem);
-    ctx.drawImage(neb, 0, 0, w, h);
+    const padX = Math.max(48, w * 0.08);
+    const padY = Math.max(36, h * 0.08);
+    const nebOx = clamp(-cam.x * 0.025, -padX * 0.85, padX * 0.85);
+    const nebOy = clamp(-cam.y * 0.025, -padY * 0.85, padY * 0.85);
+    ctx.drawImage(neb, -padX + nebOx, -padY + nebOy, w + padX * 2, h + padY * 2);
 
-    // 2. Parallax spectral starfield
+    // 2. Parallax spectral starfield (3 depth tiers)
     for (const layer of this.starLayers) {
       const ox = -cam.x * layer.parallax;
       const oy = -cam.y * layer.parallax;
@@ -266,6 +334,20 @@ export class SpaceRenderer {
     ctx.scale(cam.zoom, cam.zoom);
     ctx.translate(-cam.x, -cam.y);
 
+    // 3b. Volumetric ambient starlight wash across the orbital plane
+    const starGlowRgb = hexToRgb(currentSystem.star.glow || '#ff9d3b');
+    const starWash = ctx.createRadialGradient(0, 0, currentSystem.star.radius * 0.5, 0, 0, 1450);
+    starWash.addColorStop(0, rgbToCss(starGlowRgb.r, starGlowRgb.g, starGlowRgb.b, 0.22));
+    starWash.addColorStop(0.32, rgbToCss(starGlowRgb.r, starGlowRgb.g, starGlowRgb.b, 0.08));
+    starWash.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    ctx.fillStyle = starWash;
+    ctx.beginPath();
+    ctx.arc(0, 0, 1450, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
     // 4. Orbital guide rings
     for (const body of currentSystem.bodies) {
       const isSelected = space.selectedBodyId === body.id;
@@ -284,6 +366,13 @@ export class SpaceRenderer {
 
     // 5. Central Star (or Pulsar / Binary / Singularity)
     this._renderStar(ctx, currentSystem.star, time, space.solarFlare);
+
+    // 5b. Deep-space Comets with anti-solar ion tails
+    if (currentSystem.comets && currentSystem.comets.length) {
+      for (const c of currentSystem.comets) {
+        this._renderComet(ctx, c);
+      }
+    }
 
     // 6. Solar Flare shockwave if active
     if (space.solarFlare.active) {
@@ -397,6 +486,22 @@ export class SpaceRenderer {
 
     ctx.restore();
 
+    // 15a. Foreground parallax space-dust layer for 3D depth separation
+    if (this.fgDustLayer) {
+      const fgOx = -cam.x * 1.18 * cam.zoom;
+      const fgOy = -cam.y * 1.18 * cam.zoom;
+      for (const m of this.fgDustLayer) {
+        const sx = ((m.x + fgOx) % w + w) % w;
+        const sy = ((m.y + fgOy) % h + h) % h;
+        ctx.fillStyle = m.color;
+        ctx.globalAlpha = m.alpha;
+        ctx.beginPath();
+        ctx.arc(sx, sy, m.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
     // 15b. On-Screen Directional Waypoint Arrows (Objective & Selected Target)
     if (game.mode !== 'TITLE') {
       this._renderSpaceWaypoints(ctx, w, h, game);
@@ -406,6 +511,1416 @@ export class SpaceRenderer {
     if (warpAnim.active) {
       this._renderWarpOverlay(ctx, w, h, warpAnim.progress);
     }
+  }
+
+  _renderComet(ctx, c) {
+    const antiAngle = Math.atan2(c.y, c.x);
+    const tailLen = c.tailLen || 110;
+    const tx = c.x + Math.cos(antiAngle) * tailLen;
+    const ty = c.y + Math.sin(antiAngle) * tailLen;
+    ctx.save();
+    const grad = ctx.createLinearGradient(c.x, c.y, tx, ty);
+    grad.addColorStop(0, 'rgba(180, 245, 255, 0.85)');
+    grad.addColorStop(0.35, 'rgba(56, 232, 255, 0.35)');
+    grad.addColorStop(1, 'rgba(56, 232, 255, 0)');
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 4.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(c.x, c.y);
+    ctx.lineTo(tx, ty);
+    ctx.stroke();
+
+    ctx.fillStyle = '#e8fbff';
+    ctx.shadowColor = '#38e8ff';
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ================= TRUE 3D PERSPECTIVE COCKPIT VIEW =================
+  renderCockpit(ctx, w, h, game) {
+    const { space, currentSystem, time, warpAnim } = game;
+    const ship = space.ship;
+    const fx = Math.cos(ship.angle);
+    const fy = Math.sin(ship.angle);
+    const rx = -fy;
+    const ry = fx;
+    const roll = ship.roll || 0;
+    const pitch = ship.pitch || 0;
+    const cr = Math.cos(roll);
+    const sr = Math.sin(roll);
+    const cp = Math.cos(pitch);
+    const sp = Math.sin(pitch);
+
+    const hcX = w * 0.5;
+    const hcY = h * 0.435;
+    const focal = Math.min(w, h) * 0.88;
+
+    const projectDir = (dx, dy, dz) => {
+      const cz0 = dx * fx + dy * fy;
+      const cx0 = dx * rx + dy * ry;
+      const cy0 = dz;
+      const cy1 = cy0 * cp - cz0 * sp;
+      const cz1 = cy0 * sp + cz0 * cp;
+      if (cz1 <= 0.06) return null;
+      const cx2 = cx0 * cr - cy1 * sr;
+      const cy2 = cx0 * sr + cy1 * cr;
+      return {
+        sx: hcX + (cx2 / cz1) * focal,
+        sy: hcY - (cy2 / cz1) * focal,
+        cz: cz1,
+      };
+    };
+
+    const projectWorld = (wx, wy, wz = 0, nearClip = 14) => {
+      const dx = wx - ship.x;
+      const dy = wy - ship.y;
+      const dz = wz;
+      const cz0 = dx * fx + dy * fy;
+      const cx0 = dx * rx + dy * ry;
+      const cy0 = dz;
+      const cy1 = cy0 * cp - cz0 * sp;
+      const cz1 = cy0 * sp + cz0 * cp;
+      if (cz1 <= nearClip) return null;
+      const cx2 = cx0 * cr - cy1 * sr;
+      const cy2 = cx0 * sr + cy1 * cr;
+      return {
+        sx: hcX + (cx2 / cz1) * focal,
+        sy: hcY - (cy2 / cz1) * focal,
+        cz: cz1,
+        cx: cx2,
+        cy: cy2,
+        dist: Math.hypot(dx, dy, dz),
+      };
+    };
+
+    // 1. Deep space + 360-degree rolling nebula skybox
+    ctx.fillStyle = '#030610';
+    ctx.fillRect(0, 0, w, h);
+
+    const neb = this.getNebulaCanvas(currentSystem);
+    ctx.save();
+    ctx.translate(hcX, hcY);
+    ctx.rotate(-roll);
+    const skySpan = Math.max(w * 2.2, 2200);
+    const skyH = Math.max(h * 1.45, 1050);
+    const yawNorm = ((ship.angle / (Math.PI * 2)) % 1 + 1) % 1;
+    const panX = -yawNorm * skySpan;
+    const pitchShiftY = pitch * focal * 0.72;
+    ctx.globalAlpha = 0.88;
+    ctx.drawImage(neb, panX - skySpan * 0.5, -skyH * 0.5 + pitchShiftY, skySpan, skyH);
+    ctx.drawImage(neb, panX + skySpan * 0.5, -skyH * 0.5 + pitchShiftY, skySpan, skyH);
+    ctx.drawImage(neb, panX - skySpan * 1.5, -skyH * 0.5 + pitchShiftY, skySpan, skyH);
+
+    // Subtle volumetric galactic dust band tilted across the skybox
+    const cols = currentSystem.star.nebula || ['#0c2744', '#163c5e', '#24224a'];
+    const bandRgb = hexToRgb(cols[1] || '#163c5e');
+    ctx.rotate(0.26);
+    const band = ctx.createLinearGradient(0, -h * 0.45, 0, h * 0.45);
+    band.addColorStop(0, 'rgba(0,0,0,0)');
+    band.addColorStop(0.45, rgbToCss(bandRgb.r, bandRgb.g, bandRgb.b, 0.24));
+    band.addColorStop(0.55, rgbToCss(bandRgb.r, bandRgb.g, bandRgb.b, 0.18));
+    band.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalCompositeOperation = 'screen';
+    ctx.fillStyle = band;
+    ctx.fillRect(-w, -h * 0.5, w * 2, h);
+    ctx.restore();
+
+    // 2. True 3D unit-sphere skybox stars
+    for (const s of this.skyboxStars3D) {
+      const p = projectDir(s.x, s.y, s.z);
+      if (!p || p.sx < -12 || p.sx > w + 12 || p.sy < -12 || p.sy > h + 12) continue;
+      const tw = 0.65 + 0.35 * Math.sin(time * s.speed + s.phase);
+      ctx.fillStyle = s.color;
+      ctx.globalAlpha = s.alpha * tw;
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, s.r, 0, Math.PI * 2);
+      ctx.fill();
+      if (s.bright) {
+        ctx.globalAlpha = s.alpha * tw * 0.28;
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, s.r * 3.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // 3. 3D Volumetric streaming space-dust / starfield reacting to ship velocity
+    const box = 1200;
+    const halfBox = box * 0.5;
+    const shipSpd = ship.speed || Math.hypot(ship.vx, ship.vy);
+    const streakScale = clamp(shipSpd / 280, 0, 1.35) * 0.14;
+    for (const pt of this.streamStars3D) {
+      const rxw = (((pt.ox - ship.x) % box) + box) % box - halfBox;
+      const ryw = (((pt.oy - ship.y) % box) + box) % box - halfBox;
+      const wx = ship.x + rxw;
+      const wy = ship.y + ryw;
+      const p = projectWorld(wx, wy, pt.z, 28);
+      if (!p || p.sx < -40 || p.sx > w + 40 || p.sy < -40 || p.sy > h + 40) continue;
+
+      const depthFade = clamp(1 - p.cz / 720, 0.08, 1) * clamp((p.cz - 28) / 80, 0, 1);
+      const rad = clamp((pt.r * 165) / p.cz, 0.5, 3.2);
+
+      if (shipSpd > 22) {
+        const prev = projectWorld(wx - ship.vx * streakScale, wy - ship.vy * streakScale, pt.z, 22);
+        if (prev) {
+          ctx.strokeStyle = pt.color;
+          ctx.globalAlpha = pt.alpha * depthFade * 0.72;
+          ctx.lineWidth = Math.max(0.8, rad * 0.85);
+          ctx.beginPath();
+          ctx.moveTo(prev.sx, prev.sy);
+          ctx.lineTo(p.sx, p.sy);
+          ctx.stroke();
+          continue;
+        }
+      }
+      ctx.fillStyle = pt.color;
+      ctx.globalAlpha = pt.alpha * depthFade;
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // 4. Perspective 3D Ecliptic Orbit Arcs (subtle spatial orientation cues)
+    const obj = game.getActiveObjective ? game.getActiveObjective() : null;
+    const objBody = obj && obj.targetBody ? obj.targetBody : null;
+    for (const body of currentSystem.bodies) {
+      const isObj = objBody && objBody.id === body.id;
+      const isSel = space.selectedBodyId === body.id;
+      if (!isObj && !isSel && body.kind !== 'PLANET' && body.kind !== 'GAS_GIANT') continue;
+      ctx.save();
+      ctx.strokeStyle = isObj
+        ? 'rgba(196, 133, 255, 0.30)'
+        : isSel
+          ? 'rgba(56, 232, 255, 0.28)'
+          : 'rgba(110, 165, 220, 0.09)';
+      ctx.lineWidth = isObj || isSel ? 1.5 : 1;
+      const segs = 56;
+      const bz = body.elevation || 0;
+      let started = false;
+      ctx.beginPath();
+      for (let i = 0; i <= segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        const p = projectWorld(Math.cos(a) * body.orbitRadius, Math.sin(a) * body.orbitRadius, bz, 30);
+        if (p && p.sx > -w && p.sx < w * 2 && p.sy > -h && p.sy < h * 2) {
+          if (!started) {
+            ctx.moveTo(p.sx, p.sy);
+            started = true;
+          } else {
+            ctx.lineTo(p.sx, p.sy);
+          }
+        } else {
+          started = false;
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 5. Gather & Depth-Sort All 3D Celestial Objects
+    const starProj = projectWorld(0, 0, 0, 20);
+    const items = [];
+
+    if (starProj) {
+      const sr = (currentSystem.star.radius * 1.48 / starProj.cz) * focal;
+      items.push({ kind: 'STAR', cz: starProj.cz, proj: starProj, r: sr, star: currentSystem.star });
+    }
+
+    for (const body of currentSystem.bodies) {
+      const bz = body.elevation || 0;
+      const p = projectWorld(body.x, body.y, bz, 22);
+      if (p) {
+        const scaleMult = body.kind === 'PLANET' || body.kind === 'GAS_GIANT' ? 1.68 : 1.45;
+        const pr = (body.radius * scaleMult / p.cz) * focal;
+        items.push({ kind: 'BODY', cz: p.cz, proj: p, r: pr, body, wz: bz });
+      }
+      if (body.moons && body.moons.length) {
+        for (const m of body.moons) {
+          const mz = bz + (m.elevation || 0);
+          const mp = projectWorld(m.x, m.y, mz, 18);
+          if (mp) {
+            const mr = (m.radius * 1.6 / mp.cz) * focal;
+            items.push({ kind: 'MOON', cz: mp.cz, proj: mp, r: mr, moon: m, parent: body, wz: mz });
+          }
+        }
+      }
+    }
+
+    if (currentSystem.comets && currentSystem.comets.length) {
+      for (const c of currentSystem.comets) {
+        const cz0 = c.elevation || 22;
+        const cpj = projectWorld(c.x, c.y, cz0, 20);
+        if (cpj) {
+          items.push({ kind: 'COMET', cz: cpj.cz, proj: cpj, comet: c, wz: cz0 });
+        }
+      }
+    }
+
+    for (let i = 0; i < currentSystem.asteroids.length; i++) {
+      const ast = currentSystem.asteroids[i];
+      if (ast.depleted) continue;
+      const az = ((i % 7) - 3) * 14;
+      const ap = projectWorld(ast.x, ast.y, az, 16);
+      if (ap && ap.sx > -140 && ap.sx < w + 140 && ap.sy > -140 && ap.sy < h + 140) {
+        const ar = (ast.radius * 1.32 / ap.cz) * focal;
+        items.push({ kind: 'ASTEROID', cz: ap.cz, proj: ap, r: ar, ast });
+      }
+    }
+
+    for (const sen of currentSystem.sentinels) {
+      const spj = projectWorld(sen.x, sen.y, 12, 16);
+      if (spj) {
+        const sr = (18 / spj.cz) * focal;
+        items.push({ kind: 'SENTINEL', cz: spj.cz, proj: spj, r: sr, sen });
+      }
+    }
+
+    for (const pk of space.pickups) {
+      const ppj = projectWorld(pk.x, pk.y, 0, 14);
+      if (ppj) {
+        items.push({ kind: 'PICKUP', cz: ppj.cz, proj: ppj, pk });
+      }
+    }
+
+    // Back-to-front painter's sort
+    items.sort((a, b) => b.cz - a.cz);
+
+    const projectedBodies = [];
+
+    for (const item of items) {
+      if (item.kind === 'STAR') {
+        this._renderCockpitStar3D(ctx, item, time, space.solarFlare);
+      } else if (item.kind === 'BODY') {
+        const b = item.body;
+        const p = item.proj;
+        const pr = clamp(item.r, 4, Math.max(w, h) * 0.95);
+        projectedBodies.push({ body: b, sx: p.sx, sy: p.sy, r: pr, dist: p.dist, cz: item.cz });
+
+        if (b.kind === 'PLANET' || b.kind === 'GAS_GIANT') {
+          this._renderCockpitPlanet3D(ctx, item, pr, starProj, currentSystem.star, { fx, fy, rx, ry, cr, sr, cp, sp, roll });
+        } else {
+          ctx.save();
+          ctx.translate(p.sx, p.sy);
+          const s = clamp(pr / Math.max(12, b.radius), 0.22, 6.5);
+          ctx.scale(s, s);
+          if (b.kind === 'DERELICT') {
+            this._renderDerelict(ctx, b, time);
+          } else if (b.kind === 'RELAY') {
+            this._renderRelay(ctx, b, time, game.state.relaysDecoded.includes(b.relayIndex));
+          } else if (b.kind === 'GATE') {
+            this._renderGate(ctx, b, time, game.state.relaysDecoded.length >= 5);
+          }
+          ctx.restore();
+        }
+      } else if (item.kind === 'MOON') {
+        const p = item.proj;
+        const mr = clamp(item.r, 1.8, 95);
+        ctx.save();
+        ctx.translate(p.sx, p.sy);
+        ctx.fillStyle = item.moon.color || '#b8c4d4';
+        ctx.beginPath();
+        ctx.arc(0, 0, mr, 0, Math.PI * 2);
+        ctx.fill();
+        // Directional crescent shade
+        const lx = -item.moon.x;
+        const ly = -item.moon.y;
+        const lcamX = lx * rx + ly * ry;
+        const lcamZ = lx * fx + ly * fy;
+        const lightAngle = Math.atan2(lcamZ * 0.15, lcamX);
+        ctx.rotate(lightAngle + roll);
+        const mg = ctx.createLinearGradient(mr * 0.5, 0, -mr, 0);
+        mg.addColorStop(0, 'rgba(255,255,255,0.16)');
+        mg.addColorStop(0.55, 'rgba(4,8,18,0.45)');
+        mg.addColorStop(1, 'rgba(2,5,12,0.88)');
+        ctx.fillStyle = mg;
+        ctx.beginPath();
+        ctx.arc(0, 0, mr * 1.02, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else if (item.kind === 'COMET') {
+        const c = item.comet;
+        const antiA = Math.atan2(c.y, c.x);
+        const tailEnd = projectWorld(
+          c.x + Math.cos(antiA) * (c.tailLen || 130),
+          c.y + Math.sin(antiA) * (c.tailLen || 130),
+          item.wz,
+          14,
+        );
+        const p = item.proj;
+        const crd = clamp((10 / p.cz) * focal, 2, 16);
+        ctx.save();
+        if (tailEnd) {
+          const tg = ctx.createLinearGradient(p.sx, p.sy, tailEnd.sx, tailEnd.sy);
+          tg.addColorStop(0, 'rgba(195, 248, 255, 0.85)');
+          tg.addColorStop(0.4, 'rgba(56, 232, 255, 0.35)');
+          tg.addColorStop(1, 'rgba(56, 232, 255, 0)');
+          ctx.strokeStyle = tg;
+          ctx.lineWidth = Math.max(1.5, crd * 1.3);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(p.sx, p.sy);
+          ctx.lineTo(tailEnd.sx, tailEnd.sy);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#e8fcff';
+        ctx.shadowColor = '#38e8ff';
+        ctx.shadowBlur = 14;
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, crd, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else if (item.kind === 'ASTEROID') {
+        const ast = item.ast;
+        const p = item.proj;
+        const scale = clamp(item.r / Math.max(10, ast.radius), 0.14, 4.2);
+        ctx.save();
+        ctx.translate(p.sx, p.sy);
+        ctx.rotate(ast.rot + time * ast.rotSpeed + roll);
+        ctx.scale(scale, scale);
+        ctx.beginPath();
+        ast.verts.forEach((v, idx) => (idx === 0 ? ctx.moveTo(v.x, v.y) : ctx.lineTo(v.x, v.y)));
+        ctx.closePath();
+        const fill = ast.resourceType === 'isotopes' ? '#3d255e' : ast.resourceType === 'crystals' ? '#1e3c59' : '#403832';
+        const stroke = ast.resourceType === 'isotopes' ? '#c485ff' : ast.resourceType === 'crystals' ? '#38e8ff' : '#a89686';
+        ctx.fillStyle = fill;
+        ctx.fill();
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = space.miningTarget && space.miningTarget.id === ast.id ? 2.6 : 1.3;
+        ctx.stroke();
+        if (ast.resourceType !== 'ore') {
+          ctx.fillStyle = stroke;
+          ctx.beginPath();
+          ctx.moveTo(-ast.radius * 0.25, -ast.radius * 0.2);
+          ctx.lineTo(ast.radius * 0.35, -ast.radius * 0.05);
+          ctx.lineTo(ast.radius * 0.08, ast.radius * 0.32);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      } else if (item.kind === 'SENTINEL') {
+        const p = item.proj;
+        const s = clamp(item.r / 16, 0.25, 3.5);
+        ctx.save();
+        ctx.translate(p.sx, p.sy);
+        ctx.scale(s, s);
+        this._renderSentinel(ctx, { ...item.sen, x: 0, y: 0 }, time);
+        ctx.restore();
+      } else if (item.kind === 'PICKUP') {
+        const p = item.proj;
+        const col = item.pk.type === 'isotopes' ? '#c485ff' : item.pk.type === 'crystals' ? '#38e8ff' : '#ffb347';
+        const pr = clamp((8 / p.cz) * focal, 2, 10);
+        ctx.save();
+        ctx.fillStyle = col;
+        ctx.shadowColor = col;
+        ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, pr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    space.cockpitProjectedBodies = projectedBodies;
+
+    // 6. Wing-mounted Twin Plasma Extraction / Skim Beams & Active Quantum Scan Grid
+    if (space.beamActive && space.beamTargetPos) {
+      const bp = projectWorld(space.beamTargetPos.x, space.beamTargetPos.y, 0, 14);
+      if (bp) {
+        const mainCol = space.beamKind === 'SKIM' ? '#3ef5a3' : '#38e8ff';
+        const coreCol = space.beamKind === 'SKIM' ? '#dbffef' : '#ffffff';
+        const emitters = [
+          { x: w * 0.14, y: h * 0.80 },
+          { x: w * 0.86, y: h * 0.80 },
+        ];
+        ctx.save();
+        for (const em of emitters) {
+          ctx.strokeStyle = mainCol;
+          ctx.lineWidth = 6 + Math.sin(time * 42) * 1.6;
+          ctx.globalAlpha = 0.42;
+          ctx.beginPath();
+          ctx.moveTo(em.x, em.y);
+          ctx.lineTo(bp.sx, bp.sy);
+          ctx.stroke();
+
+          ctx.strokeStyle = coreCol;
+          ctx.lineWidth = 2;
+          ctx.globalAlpha = 0.95;
+          ctx.beginPath();
+          ctx.moveTo(em.x, em.y);
+          ctx.lineTo(bp.sx, bp.sy);
+          ctx.stroke();
+        }
+        ctx.fillStyle = mainCol;
+        ctx.globalAlpha = 0.8;
+        ctx.beginPath();
+        ctx.arc(bp.sx, bp.sy, 11 + Math.sin(time * 32) * 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    if (space.scanningBodyId) {
+      const scanProj = projectedBodies.find((pb) => pb.body.id === space.scanningBodyId);
+      if (scanProj) {
+        const { sx, sy, r, body } = scanProj;
+        const pct = Math.round(body.scanProgress * 100);
+        const pulseT = (time * 2.1) % 1;
+        ctx.save();
+        // Converging quantum telemetry beams from canopy emitters
+        ctx.strokeStyle = 'rgba(56, 232, 255, 0.35)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.moveTo(w * 0.18, h * 0.81);
+        ctx.lineTo(sx, sy);
+        ctx.moveTo(w * 0.82, h * 0.81);
+        ctx.lineTo(sx, sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Expanding holographic echo ring
+        ctx.strokeStyle = `rgba(62, 245, 163, ${(1 - pulseT) * 0.85})`;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(24, r) + pulseT * 42, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Crisp scan progress arc
+        const ringR = clamp(r + 14, 28, Math.min(w, h) * 0.38);
+        ctx.strokeStyle = 'rgba(56, 232, 255, 0.25)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(sx, sy, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#38e8ff';
+        ctx.shadowColor = '#38e8ff';
+        ctx.shadowBlur = 12;
+        ctx.lineWidth = 4.2;
+        ctx.beginPath();
+        ctx.arc(sx, sy, ringR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * body.scanProgress);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        ctx.font = '700 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#38e8ff';
+        ctx.fillText(`QUANTUM SCAN · ${pct}%`, sx, sy - ringR - 10);
+        ctx.restore();
+      }
+    }
+
+    // 7. Holographic Canopy Glass Flight HUD (Pitch Ladder, Heading Tape, Target Lock & Steering Chevrons)
+    this._renderCockpitGlassHUD(ctx, w, h, game, projectedBodies, hcX, hcY, roll, pitch, focal, obj);
+
+    // 8. Illuminated High-Tech Diegetic Cockpit Canopy Frame & Bottom Console
+    this._renderCockpitConsole(ctx, w, h, game, roll, pitch, obj);
+
+    // 9. Warp Jump Hyperspace Streak Overlay
+    if (warpAnim.active) {
+      this._renderWarpOverlay(ctx, w, h, warpAnim.progress);
+    }
+  }
+
+  _renderCockpitStar3D(ctx, item, time, solarFlare) {
+    const { sx, sy } = item.proj;
+    const star = item.star;
+    const pulse = 1 + Math.sin(time * 1.9) * 0.03 + (solarFlare.active && solarFlare.phase === 'WARN' ? 0.08 : 0);
+    const r = clamp(item.r * pulse, 10, 320);
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    if (star.blackHole) {
+      const outer = ctx.createRadialGradient(0, 0, r * 0.65, 0, 0, r * 4.2);
+      outer.addColorStop(0, 'rgba(210, 155, 255, 0.85)');
+      outer.addColorStop(0.28, 'rgba(110, 62, 255, 0.42)');
+      outer.addColorStop(0.65, 'rgba(56, 232, 255, 0.12)');
+      outer.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.globalCompositeOperation = 'screen';
+      ctx.fillStyle = outer;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+
+      // Relativistic accretion disk
+      ctx.save();
+      ctx.rotate(-0.22);
+      for (let i = 0; i < 3; i++) {
+        ctx.strokeStyle = i === 0 ? 'rgba(225,180,255,0.75)' : 'rgba(56,232,255,0.42)';
+        ctx.lineWidth = Math.max(1.5, r * (0.09 - i * 0.02));
+        ctx.beginPath();
+        ctx.ellipse(0, 0, r * (1.85 + i * 0.35), r * (0.42 + i * 0.1), 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      ctx.fillStyle = '#030208';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.82, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#efe0ff';
+      ctx.lineWidth = Math.max(1.8, r * 0.06);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
+    const glowRgb = hexToRgb(star.glow);
+    const midRgb = hexToRgb(star.mid);
+
+    // Wide atmospheric corona glow
+    ctx.globalCompositeOperation = 'screen';
+    const corona = ctx.createRadialGradient(0, 0, r * 0.5, 0, 0, r * 4.6);
+    corona.addColorStop(0, rgbToCss(midRgb.r, midRgb.g, midRgb.b, 0.92));
+    corona.addColorStop(0.24, rgbToCss(glowRgb.r, glowRgb.g, glowRgb.b, 0.45));
+    corona.addColorStop(0.58, rgbToCss(glowRgb.r, glowRgb.g, glowRgb.b, 0.12));
+    corona.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = corona;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 4.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp horizontal anamorphic starlight flare
+    const flareW = r * 5.2;
+    const flare = ctx.createLinearGradient(-flareW, 0, flareW, 0);
+    flare.addColorStop(0, 'rgba(0,0,0,0)');
+    flare.addColorStop(0.38, rgbToCss(midRgb.r, midRgb.g, midRgb.b, 0.25));
+    flare.addColorStop(0.5, 'rgba(255,255,255,0.68)');
+    flare.addColorStop(0.62, rgbToCss(midRgb.r, midRgb.g, midRgb.b, 0.25));
+    flare.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = flare;
+    ctx.fillRect(-flareW, -Math.max(2, r * 0.08), flareW * 2, Math.max(4, r * 0.16));
+
+    // Pulsar twin radiation jets
+    if (star.pulsar) {
+      ctx.save();
+      ctx.rotate(time * 0.85);
+      for (const dir of [-1, 1]) {
+        const jg = ctx.createLinearGradient(0, 0, dir * r * 5.5, 0);
+        jg.addColorStop(0, 'rgba(175, 250, 255, 0.78)');
+        jg.addColorStop(0.5, 'rgba(56, 232, 255, 0.22)');
+        jg.addColorStop(1, 'rgba(56, 232, 255, 0)');
+        ctx.fillStyle = jg;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(dir * r * 5.5, -r * 0.35);
+        ctx.lineTo(dir * r * 5.5, r * 0.35);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Photosphere core
+    ctx.globalCompositeOperation = 'source-over';
+    const sphere = ctx.createRadialGradient(-r * 0.18, -r * 0.18, r * 0.08, 0, 0, r);
+    sphere.addColorStop(0, star.core);
+    sphere.addColorStop(0.65, star.mid);
+    sphere.addColorStop(1, star.glow);
+    ctx.fillStyle = sphere;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Binary companion
+    if (star.binary) {
+      const ba = time * 0.42;
+      const bx = Math.cos(ba) * r * 1.85;
+      const by = Math.sin(ba) * r * 0.75;
+      const br = r * 0.42;
+      const bg = ctx.createRadialGradient(bx, by, br * 0.15, bx, by, br * 2.4);
+      bg.addColorStop(0, '#ffffff');
+      bg.addColorStop(0.42, star.compColor || '#7ad7ff');
+      bg.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.globalCompositeOperation = 'screen';
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.arc(bx, by, br * 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  _renderCockpitPlanet3D(ctx, item, pr, starProj, star, cam) {
+    const body = item.body;
+    const { sx, sy } = item.proj;
+    const biome = BIOMES[body.biomeKey] || BIOMES.TERRESTRIAL;
+    const atmoRgb = hexToRgb(biome.atmo || '#38e8ff');
+
+    // Compute 3D light direction from planet to central star (0,0,0) in camera space
+    const wx = -body.x;
+    const wy = -body.y;
+    const wz = -(item.wz || 0);
+    const wLen = Math.hypot(wx, wy, wz) || 1;
+    const ulx = wx / wLen;
+    const uly = wy / wLen;
+    const ulz = wz / wLen;
+
+    const lcz0 = ulx * cam.fx + uly * cam.fy;
+    const lcx0 = ulx * cam.rx + uly * cam.ry;
+    const lcy0 = ulz;
+    const lcy1 = lcy0 * cam.cp - lcz0 * cam.sp;
+    const lcz1 = lcy0 * cam.sp + lcz0 * cam.cp;
+    const lcx2 = lcx0 * cam.cr - lcy1 * cam.sr;
+    const lcy2 = lcx0 * cam.sr + lcy1 * cam.cr;
+
+    // 2D screen-space sun direction angle (canvas +Y is down, so negate lcy2)
+    const sunScreenAngle = Math.atan2(-lcy2, lcx2);
+    // Phase factor: +1 when star is behind planet (backlit crescent/eclipse), -1 when star is behind ship (full lit)
+    const phase = clamp(lcz1, -1, 1);
+
+    // Check for Solar Eclipse Corona Halo (planet in front of star along line of sight)
+    let eclipseStrength = 0;
+    if (starProj && starProj.cz > item.cz) {
+      const sep = Math.hypot(sx - starProj.sx, sy - starProj.sy);
+      const thresh = pr * 2.45;
+      if (sep < thresh) {
+        eclipseStrength = clamp(1 - sep / thresh, 0, 1);
+      }
+    }
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    // Eclipse blazing corona halo peeking behind planet rim
+    if (eclipseStrength > 0.05) {
+      const starRgb = hexToRgb(star.mid || '#ffd470');
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const ec = ctx.createRadialGradient(0, 0, pr * 0.92, 0, 0, pr * (1.85 + eclipseStrength * 1.15));
+      ec.addColorStop(0, rgbToCss(255, 250, 235, 0.78 * eclipseStrength));
+      ec.addColorStop(0.28, rgbToCss(starRgb.r, starRgb.g, starRgb.b, 0.48 * eclipseStrength));
+      ec.addColorStop(0.65, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.16 * eclipseStrength));
+      ec.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = ec;
+      ctx.beginPath();
+      ctx.arc(0, 0, pr * (1.85 + eclipseStrength * 1.15), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Back half of 3D tilted planetary rings
+    const ringTilt = (body.ringTilt || 0.25) - cam.roll;
+    if (body.hasRings) {
+      this._renderCockpitRings3D(ctx, pr, ringTilt, body.ringColor || '#d7c29f', 'BACK', sunScreenAngle);
+    }
+
+    // Outer volumetric atmospheric halo glow
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const outerHalo = ctx.createRadialGradient(0, 0, pr * 0.84, 0, 0, pr * 1.38);
+    outerHalo.addColorStop(0, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.42));
+    outerHalo.addColorStop(0.45, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.14));
+    outerHalo.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = outerHalo;
+    ctx.beginPath();
+    ctx.arc(0, 0, pr * 1.38, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // High-res procedural textured planet sprite
+    const sprite = this.getPlanetCanvas(body);
+    const drawR = pr * 1.2;
+    ctx.drawImage(sprite, -drawR, -drawR, drawR * 2, drawR * 2);
+
+    // True 3D directional lighting & day/night terminator shadow
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(0, 0, pr * 1.005, 0, Math.PI * 2);
+    ctx.clip();
+
+    ctx.rotate(sunScreenAngle);
+    const termShift = lerp(0.58, -0.35, (phase + 1) * 0.5);
+    const sh = ctx.createLinearGradient(pr * (termShift + 0.42), 0, pr * (termShift - 1.18), 0);
+    sh.addColorStop(0, 'rgba(0,0,0,0)');
+    sh.addColorStop(0.45, 'rgba(3, 7, 18, 0.34)');
+    sh.addColorStop(0.82, 'rgba(2, 4, 12, 0.78)');
+    sh.addColorStop(1, 'rgba(1, 3, 9, 0.92)');
+    ctx.fillStyle = sh;
+    ctx.fillRect(-pr * 1.1, -pr * 1.1, pr * 2.2, pr * 2.2);
+
+    // Sunlit atmospheric limb crescent scattering (Fresnel rim glow!)
+    ctx.globalCompositeOperation = 'screen';
+    const limb = ctx.createRadialGradient(pr * 0.22, 0, pr * 0.74, 0, 0, pr * 1.02);
+    limb.addColorStop(0, 'rgba(0,0,0,0)');
+    limb.addColorStop(0.76, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.14));
+    limb.addColorStop(0.94, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.72));
+    limb.addColorStop(1, 'rgba(255,255,255,0.65)');
+    ctx.fillStyle = limb;
+    ctx.beginPath();
+    ctx.arc(0, 0, pr * 1.01, -Math.PI * 0.58, Math.PI * 0.58);
+    ctx.lineTo(0, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // Front half of 3D tilted planetary rings
+    if (body.hasRings) {
+      this._renderCockpitRings3D(ctx, pr, ringTilt, body.ringColor || '#d7c29f', 'FRONT', sunScreenAngle);
+    }
+
+    ctx.restore();
+  }
+
+  _renderCockpitRings3D(ctx, radius, tilt, colorHex, side, sunAngle) {
+    const rgb = hexToRgb(colorHex);
+    ctx.save();
+    ctx.rotate(tilt);
+    const startA = side === 'BACK' ? Math.PI : 0;
+    const endA = side === 'BACK' ? Math.PI * 2 : Math.PI;
+    const bands = [
+      { rx: radius * 2.15, ry: radius * 0.44, w: radius * 0.22, a: 0.30 },
+      { rx: radius * 1.78, ry: radius * 0.36, w: radius * 0.19, a: 0.48 },
+      { rx: radius * 1.46, ry: radius * 0.30, w: radius * 0.12, a: 0.26 },
+    ];
+    for (const b of bands) {
+      ctx.strokeStyle = rgbToCss(rgb.r, rgb.g, rgb.b, b.a);
+      ctx.lineWidth = Math.max(1, b.w);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, b.rx, b.ry, 0, startA, endA);
+      ctx.stroke();
+    }
+    // Cast planet umbra shadow on the back ring opposite sun direction
+    if (side === 'BACK') {
+      const shadowSide = Math.cos(sunAngle - tilt) >= 0 ? -1 : 1;
+      ctx.strokeStyle = 'rgba(2, 5, 14, 0.62)';
+      ctx.lineWidth = radius * 0.42;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, radius * 1.75, radius * 0.36, 0, shadowSide > 0 ? Math.PI * 1.15 : Math.PI * 1.55, shadowSide > 0 ? Math.PI * 1.48 : Math.PI * 1.88);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  _renderCockpitGlassHUD(ctx, w, h, game, projectedBodies, hcX, hcY, roll, pitch, focal, obj) {
+    const { space, currentSystem, time } = game;
+    const ship = space.ship;
+    const objBody = obj && obj.targetBody ? obj.targetBody : null;
+    const selBody = space.getSelectedBody();
+
+    // 1. Top Heading Compass Tape (cleanly below HTML top bar)
+    const tapeY = 76;
+    const tapeW = Math.min(400, w * 0.34);
+    const headingDeg = (((ship.angle * 180) / Math.PI) % 360 + 360) % 360;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(hcX - tapeW * 0.5, tapeY - 14, tapeW, 30);
+    ctx.clip();
+
+    ctx.strokeStyle = 'rgba(56, 232, 255, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(hcX - tapeW * 0.5, tapeY + 9);
+    ctx.lineTo(hcX + tapeW * 0.5, tapeY + 9);
+    ctx.stroke();
+
+    const pxPerDeg = 3.2;
+    const startDeg = Math.floor((headingDeg - tapeW / (2 * pxPerDeg)) / 15) * 15;
+    const endDeg = Math.ceil((headingDeg + tapeW / (2 * pxPerDeg)) / 15) * 15;
+    ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    const cardinals = { 0: 'E', 90: 'S', 180: 'W', 270: 'N' };
+    for (let d = startDeg; d <= endDeg; d += 15) {
+      const tx = hcX + (d - headingDeg) * pxPerDeg;
+      const norm = ((d % 360) + 360) % 360;
+      const major = norm % 45 === 0;
+      ctx.strokeStyle = major ? 'rgba(56, 232, 255, 0.72)' : 'rgba(56, 232, 255, 0.32)';
+      ctx.beginPath();
+      ctx.moveTo(tx, tapeY + 9);
+      ctx.lineTo(tx, tapeY + (major ? 2 : 5));
+      ctx.stroke();
+      if (major) {
+        ctx.fillStyle = cardinals[norm] ? '#38e8ff' : 'rgba(180, 224, 255, 0.72)';
+        ctx.fillText(cardinals[norm] || `${norm}`, tx, tapeY - 1);
+      }
+    }
+
+    // Blips on heading tape for Star and Objective Target
+    const drawTapeBlip = (worldX, worldY, col, isDiamond) => {
+      const a = Math.atan2(worldY - ship.y, worldX - ship.x);
+      const diffDeg = (angleDiff(ship.angle, a) * 180) / Math.PI;
+      const bx = hcX + diffDeg * pxPerDeg;
+      if (bx < hcX - tapeW * 0.48 || bx > hcX + tapeW * 0.48) return;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      if (isDiamond) {
+        ctx.moveTo(bx, tapeY + 3);
+        ctx.lineTo(bx + 4.5, tapeY + 8.5);
+        ctx.lineTo(bx, tapeY + 14);
+        ctx.lineTo(bx - 4.5, tapeY + 8.5);
+        ctx.closePath();
+      } else {
+        ctx.arc(bx, tapeY + 8.5, 3.5, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    };
+    drawTapeBlip(0, 0, currentSystem.star.mid || '#ffd470', false);
+    if (objBody) drawTapeBlip(objBody.x, objBody.y, (obj && obj.accent) || '#c485ff', true);
+    else if (selBody) drawTapeBlip(selBody.x, selBody.y, '#38e8ff', true);
+    ctx.restore();
+
+    // Center heading caret & numeric readout
+    ctx.save();
+    ctx.fillStyle = '#38e8ff';
+    ctx.beginPath();
+    ctx.moveTo(hcX, tapeY + 10);
+    ctx.lineTo(hcX - 4.5, tapeY + 16);
+    ctx.lineTo(hcX + 4.5, tapeY + 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(210, 244, 255, 0.9)';
+    ctx.fillText(`HDG ${String(Math.round(headingDeg)).padStart(3, '0')}°`, hcX, tapeY + 28);
+    ctx.restore();
+
+    // 2. Holographic Artificial Horizon & Boresight Reticle (rotates with ship.roll)
+    ctx.save();
+    ctx.translate(hcX, hcY);
+    ctx.rotate(-roll);
+    const pitchY = pitch * focal * 0.35;
+
+    // Horizon wing ticks
+    ctx.strokeStyle = 'rgba(56, 232, 255, 0.34)';
+    ctx.lineWidth = 1.4;
+    for (const sgn of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(sgn * 44, pitchY);
+      ctx.lineTo(sgn * 102, pitchY);
+      ctx.lineTo(sgn * 102, pitchY + 7);
+      ctx.stroke();
+
+      // Upper/lower pitch bars
+      ctx.strokeStyle = 'rgba(56, 232, 255, 0.16)';
+      ctx.beginPath();
+      ctx.moveTo(sgn * 34, pitchY - 34);
+      ctx.lineTo(sgn * 58, pitchY - 34);
+      ctx.moveTo(sgn * 34, pitchY + 34);
+      ctx.lineTo(sgn * 58, pitchY + 34);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(56, 232, 255, 0.34)';
+    }
+    ctx.restore();
+
+    // Fixed center ship boresight chevron
+    ctx.save();
+    ctx.translate(hcX, hcY);
+    ctx.strokeStyle = 'rgba(56, 232, 255, 0.72)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-14, 0);
+    ctx.lineTo(-5, 0);
+    ctx.lineTo(0, 5);
+    ctx.lineTo(5, 0);
+    ctx.lineTo(14, 0);
+    ctx.stroke();
+    ctx.fillStyle = '#38e8ff';
+    ctx.beginPath();
+    ctx.arc(0, 0, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 3. Projected Canopy Target Brackets & Off-Screen Steering Chevrons
+    const consoleTop = h - 168;
+    const drawTargetMarker = (body, color, prefix, isPrimary) => {
+      if (!body) return;
+      const km = Math.round(space.getEdgeDistance(body));
+      const proj = projectedBodies.find((pb) => pb.body.id === body.id);
+      const onScreen = proj && proj.sx > 70 && proj.sx < w - 70 && proj.sy > 84 && proj.sy < consoleTop - 22;
+
+      if (onScreen) {
+        const br = clamp(proj.r + 12, 20, Math.min(w, h) * 0.32);
+        const len = clamp(br * 0.28, 9, 20);
+        ctx.save();
+        ctx.translate(proj.sx, proj.sy);
+        ctx.strokeStyle = color;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 10;
+        ctx.lineWidth = isPrimary ? 2.1 : 1.5;
+        for (const [bx, by] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+          ctx.beginPath();
+          ctx.moveTo(bx * br, by * (br - len));
+          ctx.lineTo(bx * br, by * br);
+          ctx.lineTo(bx * (br - len), by * br);
+          ctx.stroke();
+        }
+        ctx.shadowBlur = 0;
+
+        // Label + action prompt under bracket
+        const inScan = space.isInScanRange(body);
+        const inInteract = space.isInInteractRange(body);
+        let hint = `${km} km`;
+        if (body.kind === 'RELAY' && !game.state.relaysDecoded.includes(body.relayIndex)) {
+          hint = inInteract ? 'PRESS [E] DECODE RELAY' : `${km} km · RELAY`;
+        } else if (body.kind === 'GATE') {
+          hint = inInteract ? 'PRESS [E] AWAKEN GATE' : `${km} km · FINAL GATE`;
+        } else if (body.landable) {
+          hint = body.scanned
+            ? (inInteract ? 'PRESS [E] DEPLOY ROVER' : `${km} km · LANDABLE`)
+            : (inScan ? 'HOLD [SPACE] TO SCAN' : `${km} km · UNSCANNED`);
+        } else if (!body.scanned && inScan) {
+          hint = 'HOLD [SPACE] TO SCAN';
+        }
+
+        const labelY = Math.min(br + 18, consoleTop - proj.sy - 20);
+        ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = color;
+        ctx.fillText(`${prefix}${body.name.toUpperCase()}`, 0, labelY);
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = inInteract || inScan ? '#3ef5a3' : 'rgba(214, 236, 255, 0.85)';
+        ctx.fillText(hint, 0, labelY + 13);
+        ctx.restore();
+      } else {
+        // Off-screen / behind ship: pulsing LEFT or RIGHT steering indicator on canopy edge
+        const targetAngle = Math.atan2(body.y - ship.y, body.x - ship.x);
+        const diff = angleDiff(ship.angle, targetAngle);
+        const goRight = diff >= 0;
+        const ex = goRight ? w - 42 : 42;
+        const ey = clamp(hcY + Math.sin(diff) * 45, 130, consoleTop - 55);
+        const pulse = 0.72 + 0.28 * Math.sin(time * 5.6);
+
+        ctx.save();
+        ctx.translate(ex, ey);
+        ctx.fillStyle = color;
+        ctx.globalAlpha = pulse;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 14;
+        ctx.beginPath();
+        if (goRight) {
+          ctx.moveTo(14, 0);
+          ctx.lineTo(-6, -10);
+          ctx.lineTo(-2, 0);
+          ctx.lineTo(-6, 10);
+        } else {
+          ctx.moveTo(-14, 0);
+          ctx.lineTo(6, -10);
+          ctx.lineTo(2, 0);
+          ctx.lineTo(6, 10);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.globalAlpha = 1;
+
+        const txt = `${goRight ? 'TURN [D]' : 'TURN [A]'} · ${prefix}${body.name.toUpperCase()} · ${km} km`;
+        ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const tw = ctx.measureText(txt).width + 16;
+        const bx = goRight ? -tw - 14 : 14;
+        ctx.fillStyle = 'rgba(5, 11, 24, 0.88)';
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(bx, -11, tw, 22, 5);
+        else ctx.rect(bx, -11, tw, 22);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        ctx.textAlign = 'left';
+        ctx.fillText(txt, bx + 8, 3.5);
+        ctx.restore();
+      }
+    };
+
+    if (objBody) {
+      drawTargetMarker(objBody, (obj && obj.accent) || '#c485ff', 'OBJ: ', true);
+    }
+    if (selBody && (!objBody || selBody.id !== objBody.id)) {
+      drawTargetMarker(selBody, '#38e8ff', '', !objBody);
+    }
+  }
+
+  _renderCockpitConsole(ctx, w, h, game, roll, pitch, obj) {
+    const { space, currentSystem, state, time } = game;
+    const ship = space.ship;
+    const stats = getComputedStats(state.upgrades);
+    const res = state.resources;
+    const consoleH = 166;
+    const topY = h - consoleH;
+    const cx = w * 0.5;
+
+    ctx.save();
+
+    // 1. Sleek Upper Canopy A-Pillar Struts (subtle aerospace framing)
+    ctx.fillStyle = '#070e1c';
+    ctx.strokeStyle = 'rgba(56, 232, 255, 0.22)';
+    ctx.lineWidth = 1.5;
+    // Left A-pillar
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(w * 0.085, 0);
+    ctx.lineTo(w * 0.022, topY + 26);
+    ctx.lineTo(0, topY + 26);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Right A-pillar
+    ctx.beginPath();
+    ctx.moveTo(w, 0);
+    ctx.lineTo(w * 0.915, 0);
+    ctx.lineTo(w * 0.978, topY + 26);
+    ctx.lineTo(w, topY + 26);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Faint glass canopy specular glints
+    ctx.strokeStyle = 'rgba(130, 225, 255, 0.08)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(w * 0.09, 10);
+    ctx.quadraticCurveTo(cx, -14, w * 0.91, 10);
+    ctx.stroke();
+
+    // 2. Sculpted Bottom Cockpit Glare-Shield & Instrument Dashboard
+    const dashGrad = ctx.createLinearGradient(0, topY - 12, 0, h);
+    dashGrad.addColorStop(0, '#101d34');
+    dashGrad.addColorStop(0.16, '#0a1324');
+    dashGrad.addColorStop(0.55, '#070e1b');
+    dashGrad.addColorStop(1, '#040811');
+
+    ctx.fillStyle = dashGrad;
+    ctx.beginPath();
+    ctx.moveTo(0, topY + 30);
+    ctx.lineTo(w * 0.24, topY + 6);
+    ctx.lineTo(cx - 115, topY + 6);
+    ctx.lineTo(cx - 86, topY - 12);
+    ctx.lineTo(cx + 86, topY - 12);
+    ctx.lineTo(cx + 115, topY + 6);
+    ctx.lineTo(w * 0.76, topY + 6);
+    ctx.lineTo(w, topY + 30);
+    ctx.lineTo(w, h);
+    ctx.lineTo(0, h);
+    ctx.closePath();
+    ctx.fill();
+
+    // Illuminated cyan/amber bezel edge along dashboard top ridge
+    const ridgeGlow = ctx.createLinearGradient(0, topY, w, topY);
+    ridgeGlow.addColorStop(0, 'rgba(56, 232, 255, 0.12)');
+    ridgeGlow.addColorStop(0.25, 'rgba(56, 232, 255, 0.72)');
+    ridgeGlow.addColorStop(0.5, 'rgba(255, 196, 96, 0.85)');
+    ridgeGlow.addColorStop(0.75, 'rgba(56, 232, 255, 0.72)');
+    ridgeGlow.addColorStop(1, 'rgba(56, 232, 255, 0.12)');
+    ctx.strokeStyle = ridgeGlow;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(0, topY + 30);
+    ctx.lineTo(w * 0.24, topY + 6);
+    ctx.lineTo(cx - 115, topY + 6);
+    ctx.lineTo(cx - 86, topY - 12);
+    ctx.lineTo(cx + 86, topY - 12);
+    ctx.lineTo(cx + 115, topY + 6);
+    ctx.lineTo(w * 0.76, topY + 6);
+    ctx.lineTo(w, topY + 30);
+    ctx.stroke();
+
+    // Ambient holographic bounce uplight on dashboard deck
+    const bounce = ctx.createRadialGradient(cx, topY + 68, 12, cx, topY + 75, w * 0.42);
+    bounce.addColorStop(0, 'rgba(56, 232, 255, 0.16)');
+    bounce.addColorStop(0.5, 'rgba(56, 232, 255, 0.05)');
+    bounce.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = bounce;
+    ctx.fillRect(0, topY - 12, w, consoleH + 12);
+
+    // 3. LEFT MFD: FUEL / THR / HULL Illuminated Telemetry Bars + System LEDs
+    const mfdW = clamp(w * 0.265, 240, 345);
+    const leftX = Math.max(22, cx - 128 - mfdW);
+    const mfdY = topY + 26;
+    const mfdH = consoleH - 38;
+    this._drawMFDFrame(ctx, leftX, mfdY, mfdW, mfdH, 'VESSEL SYSTEMS · ASTRALIS-IV', '#38e8ff');
+
+    const fuelFrac = clamp(res.fuel / Math.max(1, stats.maxFuel), 0, 1);
+    const thrFrac = clamp((ship.speed || 0) / Math.max(1, stats.shipMaxSpeed), 0, 1);
+    const hullFrac = clamp(res.hull / Math.max(1, stats.maxHull), 0, 1);
+
+    this._drawConsoleBar(ctx, leftX + 14, mfdY + 28, mfdW - 28, 'FUEL', fuelFrac, `${Math.round(res.fuel)}/${stats.maxFuel}`, fuelFrac < 0.22 ? '#ff4d6d' : '#38e8ff');
+    this._drawConsoleBar(ctx, leftX + 14, mfdY + 54, mfdW - 28, 'THR', Math.max(thrFrac, ship.thrust * 0.35), `${Math.round(ship.speed || 0)} m/s`, '#ffb347');
+    this._drawConsoleBar(ctx, leftX + 14, mfdY + 80, mfdW - 28, 'HULL', hullFrac, `${Math.round(res.hull)}/${stats.maxHull}`, hullFrac < 0.3 ? '#ff4d6d' : '#3ef5a3');
+
+    // Illuminated subsystem LEDs along bottom of Left MFD
+    const leds = [
+      { label: 'ION', on: ship.thrust > 0.08, col: '#ffb347' },
+      { label: 'SCAN', on: Boolean(space.scanningBodyId), col: '#38e8ff' },
+      { label: 'AUTO', on: Boolean(space.autopilot), col: '#c485ff' },
+      { label: 'SHLD', on: hullFrac > 0.3, col: '#3ef5a3' },
+    ];
+    const ledStep = (mfdW - 28) / leds.length;
+    ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'left';
+    leds.forEach((led, idx) => {
+      const lx = leftX + 16 + idx * ledStep;
+      const ly = mfdY + 109;
+      ctx.fillStyle = led.on ? led.col : 'rgba(110, 145, 180, 0.25)';
+      if (led.on) {
+        ctx.shadowColor = led.col;
+        ctx.shadowBlur = 8;
+      }
+      ctx.beginPath();
+      ctx.arc(lx + 4, ly - 3, 3.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = led.on ? '#e8f6ff' : 'rgba(130, 165, 200, 0.52)';
+      ctx.fillText(led.label, lx + 12, ly);
+    });
+
+    // 4. CENTER HOLOGRAPHIC 3D TACTICAL RADAR & HORIZON INDICATOR
+    const radarCx = cx;
+    const radarCy = topY + 88;
+    const radarRx = 92;
+    const radarRy = 52;
+
+    // Mini illuminated bank / horizon attitude gauge above radar rim
+    ctx.save();
+    ctx.translate(radarCx, topY + 10);
+    ctx.strokeStyle = 'rgba(56, 232, 255, 0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(0, 18, 42, -Math.PI * 0.82, -Math.PI * 0.18);
+    ctx.stroke();
+    // Live horizon bar
+    ctx.save();
+    ctx.translate(0, 12);
+    ctx.rotate(-roll * 1.4);
+    ctx.strokeStyle = '#ffb347';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-24, pitch * 26);
+    ctx.lineTo(24, pitch * 26);
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = '#38e8ff';
+    ctx.font = '700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`ROLL ${Math.round((roll * 180) / Math.PI)}°`, 0, 2);
+    ctx.restore();
+
+    // Recessed holographic radar emitter dish
+    const dishGrad = ctx.createRadialGradient(radarCx, radarCy, 6, radarCx, radarCy, radarRx);
+    dishGrad.addColorStop(0, 'rgba(18, 62, 92, 0.65)');
+    dishGrad.addColorStop(0.65, 'rgba(7, 22, 42, 0.85)');
+    dishGrad.addColorStop(1, 'rgba(4, 10, 22, 0.96)');
+    ctx.fillStyle = dishGrad;
+    ctx.beginPath();
+    ctx.ellipse(radarCx, radarCy, radarRx, radarRy, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(56, 232, 255, 0.62)';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Concentric range rings & FOV wedge
+    ctx.strokeStyle = 'rgba(56, 232, 255, 0.22)';
+    ctx.lineWidth = 1;
+    for (const frac of [0.35, 0.68]) {
+      ctx.beginPath();
+      ctx.ellipse(radarCx, radarCy, radarRx * frac, radarRy * frac, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // Forward FOV cone pointing UP on radar
+    ctx.fillStyle = 'rgba(56, 232, 255, 0.11)';
+    ctx.beginPath();
+    ctx.moveTo(radarCx, radarCy);
+    ctx.lineTo(radarCx - radarRx * 0.56, radarCy - radarRy * 0.82);
+    ctx.lineTo(radarCx + radarRx * 0.56, radarCy - radarRy * 0.82);
+    ctx.closePath();
+    ctx.fill();
+
+    // Rotating radar sweep beam
+    const sweepA = (time * 1.9) % (Math.PI * 2);
+    ctx.strokeStyle = 'rgba(62, 245, 163, 0.45)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(radarCx, radarCy);
+    ctx.lineTo(radarCx + Math.cos(sweepA) * radarRx * 0.94, radarCy + Math.sin(sweepA) * radarRy * 0.94);
+    ctx.stroke();
+
+    // Plot Ship-Relative 3D Radar Blips (Forward = Up, Right = Right)
+    const radarRange = 1350;
+    const fx = Math.cos(ship.angle);
+    const fy = Math.sin(ship.angle);
+    const rrx = -fy;
+    const rry = fx;
+    const objBodyId = obj && obj.targetBody ? obj.targetBody.id : null;
+
+    const plotRadar = (wx, wy, wz, col, rad, isObjBlip) => {
+      const dx = wx - ship.x;
+      const dy = wy - ship.y;
+      const fwd = dx * fx + dy * fy;
+      const right = dx * rrx + dy * rry;
+      const normD = Math.hypot(right, fwd) / radarRange;
+      const clampScale = normD > 0.92 ? 0.92 / normD : 1;
+      const bx = radarCx + (right / radarRange) * clampScale * radarRx;
+      const by = radarCy - (fwd / radarRange) * clampScale * radarRy;
+      const stemH = clamp((wz || 0) * 0.24, -14, 14);
+
+      if (Math.abs(stemH) > 1.5) {
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx, by - stemH);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(bx, by - stemH, rad, 0, Math.PI * 2);
+      ctx.fill();
+      if (isObjBlip) {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(bx, by - stemH, rad + 3.5 + Math.sin(time * 6) * 1.4, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    };
+
+    // Central Star on radar
+    plotRadar(0, 0, 0, currentSystem.star.mid || '#ffd470', 4.2, false);
+    // Bodies on radar
+    for (const b of currentSystem.bodies) {
+      const isObjBlip = b.id === objBodyId;
+      const col = isObjBlip
+        ? ((obj && obj.accent) || '#c485ff')
+        : b.kind === 'RELAY' || b.kind === 'GATE'
+          ? '#c485ff'
+          : b.kind === 'DERELICT'
+            ? '#ffb347'
+            : b.scanned
+              ? '#3ef5a3'
+              : '#38e8ff';
+      plotRadar(b.x, b.y, b.elevation || 0, col, isObjBlip ? 3.8 : 2.8, isObjBlip);
+    }
+    // Ship center dot
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(radarCx, radarCy - 4.5);
+    ctx.lineTo(radarCx + 3.5, radarCy + 3.5);
+    ctx.lineTo(radarCx - 3.5, radarCy + 3.5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.font = '700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(136, 224, 255, 0.78)';
+    ctx.fillText('3D LIDAR · LIVE RADAR', radarCx, topY + consoleH - 11);
+
+    // 5. RIGHT MFD: TARGET LOCK & MISSION NAV COMPUTER
+    const rightX = Math.min(w - 22 - mfdW, cx + 128);
+    this._drawMFDFrame(ctx, rightX, mfdY, mfdW, mfdH, 'NAV COMPUTER · TARGET LOCK', '#c485ff');
+
+    const focusBody = (obj && obj.targetBody) || space.getSelectedBody();
+    ctx.textAlign = 'left';
+    if (focusBody) {
+      const km = Math.round(space.getEdgeDistance(focusBody));
+      const inInteract = space.isInInteractRange(focusBody);
+      const inScan = space.isInScanRange(focusBody);
+      const isRelay = focusBody.kind === 'RELAY';
+      const isGate = focusBody.kind === 'GATE';
+
+      ctx.font = '700 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = '#eaf6ff';
+      ctx.fillText(focusBody.name.toUpperCase(), rightX + 14, mfdY + 34);
+
+      ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = '#8cb4d8';
+      ctx.fillText(`${(focusBody.biomeLabel || focusBody.kind).toUpperCase()} · ${km} KM`, rightX + 14, mfdY + 49);
+
+      const prog = focusBody.scanned ? 1 : (focusBody.scanProgress || 0);
+      const statusTxt = isRelay
+        ? (state.relaysDecoded.includes(focusBody.relayIndex) ? 'DECODED' : inInteract ? 'PRESS [E] DECODE' : 'APPROACH RELAY')
+        : isGate
+          ? (inInteract ? 'PRESS [E] AWAKEN' : 'FINAL HYPERGATE')
+          : focusBody.scanned
+            ? (focusBody.landable ? (inInteract ? 'PRESS [E] LAND' : 'LANDABLE') : 'SURVEYED')
+            : (inScan ? 'HOLD [SPACE] SCAN' : 'UNSCANNED');
+      this._drawConsoleBar(ctx, rightX + 14, mfdY + 62, mfdW - 28, 'SCAN', prog, statusTxt, prog >= 1 ? '#3ef5a3' : '#c485ff');
+    } else if (obj) {
+      ctx.font = '700 11.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = obj.accent || '#c485ff';
+      ctx.fillText(obj.title.toUpperCase().slice(0, 34), rightX + 14, mfdY + 36);
+      ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = '#c8def6';
+      ctx.fillText(obj.hops > 0 ? `STAR MAP [M] · ${obj.hops} JUMP${obj.hops > 1 ? 'S' : ''} TO TARGET` : 'PRESS [M] TO OPEN STAR MAP', rightX + 14, mfdY + 54);
+      this._drawConsoleBar(ctx, rightX + 14, mfdY + 66, mfdW - 28, 'RELAYS', state.relaysDecoded.length / 5, `${state.relaysDecoded.length}/5 DECODED`, '#3ef5a3');
+    }
+
+    // Control quick-reference strip on bottom of Right MFD
+    ctx.font = '600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = 'rgba(155, 198, 232, 0.78)';
+    ctx.fillText('W/S THRUST · A/D BANK · SPACE SCAN · E ACT · V VIEW', rightX + 14, mfdY + 110);
+
+    ctx.restore();
+  }
+
+  _drawMFDFrame(ctx, x, y, w, h, title, accent) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(4, 11, 24, 0.88)';
+    ctx.strokeStyle = 'rgba(56, 232, 255, 0.34)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x, y, w, h, 7);
+    else ctx.rect(x, y, w, h);
+    ctx.fill();
+    ctx.stroke();
+
+    // Illuminated top accent hairline
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = 0.75;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x + 10, y + 1);
+    ctx.lineTo(x + w - 10, y + 1);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    ctx.font = '700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = accent;
+    ctx.textAlign = 'left';
+    ctx.fillText(title, x + 12, y + 15);
+    ctx.restore();
+  }
+
+  _drawConsoleBar(ctx, x, y, w, label, frac, valueText, color) {
+    ctx.save();
+    ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = '#9ac0e0';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, x, y + 8);
+    ctx.fillStyle = '#e8f6ff';
+    ctx.textAlign = 'right';
+    ctx.fillText(valueText, x + w, y + 8);
+
+    const barX = x;
+    const barY = y + 12;
+    const barH = 8;
+    ctx.fillStyle = 'rgba(18, 34, 58, 0.9)';
+    ctx.fillRect(barX, barY, w, barH);
+
+    // Segmented illuminated bar cells
+    const segs = 16;
+    const gap = 2;
+    const segW = (w - gap * (segs - 1)) / segs;
+    const lit = Math.round(clamp(frac, 0, 1) * segs);
+    for (let i = 0; i < segs; i++) {
+      ctx.fillStyle = i < lit ? color : 'rgba(60, 95, 130, 0.22)';
+      if (i < lit && i === lit - 1) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 8;
+      } else {
+        ctx.shadowBlur = 0;
+      }
+      ctx.fillRect(barX + i * (segW + gap), barY, segW, barH);
+    }
+    ctx.shadowBlur = 0;
+    ctx.restore();
   }
 
   _renderSpaceWaypoints(ctx, w, h, game) {
@@ -687,6 +2202,22 @@ export class SpaceRenderer {
     if (body.kind === 'PLANET' || body.kind === 'GAS_GIANT') {
       const sprite = this.getPlanetCanvas(body);
       const drawR = body.radius * 1.2;
+      const biome = BIOMES[body.biomeKey] || BIOMES.TERRESTRIAL;
+      const atmoRgb = hexToRgb(biome.atmo || '#38e8ff');
+      const angleToStar = Math.atan2(-body.y, -body.x);
+
+      // Subtle moon orbit tracks
+      if (body.moons && body.moons.length) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(155, 200, 240, 0.14)';
+        ctx.lineWidth = 0.9 / zoom;
+        for (const m of body.moons) {
+          ctx.beginPath();
+          ctx.arc(0, 0, m.orbitRadius, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
 
       // Back half of planetary rings
       if (body.hasRings) {
@@ -695,23 +2226,60 @@ export class SpaceRenderer {
 
       ctx.drawImage(sprite, -drawR, -drawR, drawR * 2, drawR * 2);
 
-      // Directional sunlight shadow facing away from central star (0,0)
-      const angleToStar = Math.atan2(-body.y, -body.x);
+      // Directional sunlight shadow & atmospheric limb scattering relative to central star (0,0)
       ctx.save();
       ctx.rotate(angleToStar);
-      const sh = ctx.createLinearGradient(body.radius * 0.55, 0, -body.radius * 0.95, 0);
+      const sh = ctx.createLinearGradient(body.radius * 0.55, 0, -body.radius * 0.98, 0);
       sh.addColorStop(0, 'rgba(0,0,0,0)');
-      sh.addColorStop(0.55, 'rgba(3, 6, 16, 0.32)');
-      sh.addColorStop(1, 'rgba(2, 4, 12, 0.76)');
+      sh.addColorStop(0.52, 'rgba(3, 6, 16, 0.34)');
+      sh.addColorStop(1, 'rgba(2, 4, 12, 0.80)');
       ctx.fillStyle = sh;
       ctx.beginPath();
       ctx.arc(0, 0, body.radius * 1.01, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Sunlit atmospheric limb crescent glow
+      ctx.globalCompositeOperation = 'screen';
+      const limb = ctx.createRadialGradient(body.radius * 0.18, 0, body.radius * 0.72, 0, 0, body.radius * 1.04);
+      limb.addColorStop(0, 'rgba(0,0,0,0)');
+      limb.addColorStop(0.75, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.16));
+      limb.addColorStop(0.95, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.68));
+      limb.addColorStop(1, 'rgba(255,255,255,0.45)');
+      ctx.fillStyle = limb;
+      ctx.beginPath();
+      ctx.arc(0, 0, body.radius * 1.03, -Math.PI * 0.56, Math.PI * 0.56);
+      ctx.lineTo(0, 0);
+      ctx.closePath();
       ctx.fill();
       ctx.restore();
 
       // Front half of planetary rings
       if (body.hasRings) {
         this._renderRings(ctx, body.radius, body.ringTilt, body.ringColor, 'FRONT');
+      }
+
+      // Render orbiting moons with directional shading
+      if (body.moons && body.moons.length) {
+        for (const m of body.moons) {
+          const mx = m.x - body.x;
+          const my = m.y - body.y;
+          ctx.save();
+          ctx.translate(mx, my);
+          ctx.fillStyle = m.color || '#b8c4d4';
+          ctx.beginPath();
+          ctx.arc(0, 0, m.radius, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.rotate(Math.atan2(-m.y, -m.x));
+          const msh = ctx.createLinearGradient(m.radius * 0.5, 0, -m.radius, 0);
+          msh.addColorStop(0, 'rgba(255,255,255,0.18)');
+          msh.addColorStop(0.55, 'rgba(4,8,18,0.42)');
+          msh.addColorStop(1, 'rgba(2,4,12,0.86)');
+          ctx.fillStyle = msh;
+          ctx.beginPath();
+          ctx.arc(0, 0, m.radius * 1.03, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
       }
     } else if (body.kind === 'DERELICT') {
       this._renderDerelict(ctx, body, time);
