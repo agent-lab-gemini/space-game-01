@@ -25,9 +25,11 @@ class AstralisGame {
 
     this.pendingSeed = 42077;
     this.mode = 'TITLE'; // TITLE | SPACE | SURFACE | STARMAP | REFIT | ENCOUNTER | CODEX | VICTORY | GAMEOVER
+    this.viewMode = 'ORBITAL'; // ORBITAL | COCKPIT
     this.returnMode = 'SPACE';
     this.surface = null;
     this.time = 0;
+    this.viewFlash = 0;
     this.warpAnim = { active: false, progress: 0, targetSystemId: null, swapped: false };
 
     this.keys = new Set();
@@ -85,9 +87,36 @@ class AstralisGame {
       victoryAchieved: false,
     };
     this.renderer.planetCache.clear();
+    if (this.renderer.moonCache) this.renderer.moonCache.clear();
     this.renderer.nebulaCache.clear();
     this.space.enterSystem(this.currentSystem, true);
     this.logEvent('ASTRALIS-IV entered Helios Verge. Veridia Prime and Harmonic Relay Alpha detected on lidar.', 'INFO');
+  }
+
+  setViewMode(nextView) {
+    if (nextView !== 'ORBITAL' && nextView !== 'COCKPIT') return;
+    if (this.viewMode === nextView) return;
+    this.viewMode = nextView;
+    this.viewFlash = 1.0;
+    this.ui.syncViewMode(this.viewMode);
+    this.logEvent(
+      nextView === 'COCKPIT'
+        ? 'Camera switched to First-Person Bridge Cockpit View.'
+        : 'Camera switched to Top-Down Orbital Tactical View.',
+      'INFO',
+    );
+  }
+
+  toggleViewMode() {
+    if (this.mode !== 'SPACE') {
+      if (this.mode === 'SURFACE') {
+        this.ui.showToast('Surface Rover Active', 'Ascend to orbit [E] to toggle Orbital / Cockpit views.', 'amber');
+      }
+      return;
+    }
+    this.audio.unlock();
+    this.audio.playClick();
+    this.setViewMode(this.viewMode === 'ORBITAL' ? 'COCKPIT' : 'ORBITAL');
   }
 
   rerollSeed() {
@@ -101,7 +130,7 @@ class AstralisGame {
     this.surface = null;
     this.setMode('SPACE');
     this.audio.setMode('SPACE');
-    this.ui.showToast('Expedition Launched', 'Scan Veridia Prime, press [E] to deploy Rover, or investigate Relay Alpha.', 'cyan');
+    this.ui.showToast('Expedition Launched', 'Hold [SPACE] near Veridia Prime to complete an active orbital scan.', 'cyan');
     this.saveGame();
   }
 
@@ -158,12 +187,16 @@ class AstralisGame {
   }
 
   enterSurface(body) {
+    if (!body || !body.landable) {
+      this.ui.showToast('Orbital Scan Only', `${body ? body.name : 'Body'} has no solid surface for rover deployment.`, 'amber');
+      return;
+    }
     this.audio.playLanding();
     this.surface = new SurfaceExplorer(this, body, this.currentSystem);
     this.setMode('SURFACE');
     this.audio.setMode('SURFACE');
     this.logEvent(`Landed ASTRALIS-IV on ${body.name}. Pathfinder-2 rover deployed.`, 'INFO');
-    this.ui.showToast(`Landed on ${body.name}`, 'Drive with A/D, Jump with W, Core-Drill crystals with Space/Click.', 'emerald');
+    this.ui.showToast(`Landed on ${body.name}`, `Biome: ${this.surface.biome.label} · Hazards: ${this.surface.biome.hazardName || this.surface.biome.hazard}`, 'emerald');
     this.saveGame();
   }
 
@@ -198,9 +231,22 @@ class AstralisGame {
     }
 
     this.audio.playScanComplete();
-    this.space.addFloatText(body.x, body.y - body.radius - 20, `SURVEYED +${creditReward} XENOLITHS`, '#3ef5a3');
+    const unlockMsg = body.landable
+      ? `UNLOCKED · PRESS [E] TO LAND`
+      : body.skimmable
+        ? `ORBITAL SCAN ONLY · +${creditReward} XENOLITHS`
+        : `SURVEYED +${creditReward} XENOLITHS`;
+    this.space.addFloatText(body.x, body.y - body.radius - 20, unlockMsg, '#3ef5a3');
     this.logEvent(`Surveyed ${body.name} (${body.biomeLabel}) — +${creditReward} Xenoliths${extraTxt}.`, 'DISCOVERY');
-    this.ui.showToast(`Surveyed ${body.name}`, `+${creditReward} Xenoliths${extraTxt}${body.landable ? ' · Press [E] to Deploy Rover!' : ''}`, 'emerald');
+
+    const suffix = body.landable
+      ? ' · Landing unlocked — Press [E] to Deploy Rover!'
+      : body.skimmable
+        ? ' · Orbital Scan Only (Hold [SPACE] to skim Deuterium).'
+        : body.encounterId
+          ? ' · Press [E] to investigate!'
+          : '';
+    this.ui.showToast(`Surveyed ${body.name}`, `+${creditReward} Xenoliths${extraTxt}${suffix}`, 'emerald');
 
     this.addCodexEntry({
       id: `scan_${body.id}`,
@@ -210,6 +256,215 @@ class AstralisGame {
       text: body.lore || `Orbital spectral analysis complete. Resource rating: ${body.richness}.`,
     });
     this.saveGame();
+  }
+
+  _findShortestPath(startId, targetId) {
+    if (startId === targetId) return [startId];
+    const visited = new Set([startId]);
+    const queue = [[startId]];
+    while (queue.length) {
+      const path = queue.shift();
+      const last = path[path.length - 1];
+      const sys = this.galaxy.systems[last];
+      if (!sys) continue;
+      for (const nextId of sys.links || []) {
+        if (nextId === targetId) return [...path, nextId];
+        if (!visited.has(nextId)) {
+          visited.add(nextId);
+          queue.push([...path, nextId]);
+        }
+      }
+    }
+    return [startId];
+  }
+
+  getActiveObjective() {
+    const relays = this.state.relaysDecoded;
+    const relayCount = relays.length;
+
+    // Surface mode objective: point to the next unresolved surface POI, then back to ASTRALIS-IV Lander
+    if (this.mode === 'SURFACE' && this.surface) {
+      const surf = this.surface;
+      const unresolved = surf.features
+        .filter((f) => f.interactive && !f.resolved)
+        .sort((a, b) => Math.abs(a.x - surf.rover.x) - Math.abs(b.x - surf.rover.x));
+      if (unresolved.length > 0) {
+        const poi = unresolved[0];
+        const dx = Math.round(poi.x - surf.rover.x);
+        const dir = dx >= 0 ? 'EAST' : 'WEST';
+        return {
+          stepTag: `SURFACE SURVEY · ${surf.body.name.toUpperCase()}`,
+          title: `Investigate ${poi.label || 'Surface POI'}`,
+          detail: `Drive ${dir} (${Math.abs(dx)}m) and press [E] to interact. Watch for ${surf.biome.hazardName || surf.biome.hazard}.`,
+          targetBody: null,
+          targetSystem: this.currentSystem,
+          nextHopSystem: null,
+          hops: 0,
+          surfaceTargetX: poi.x,
+          surfaceTargetLabel: poi.label || 'POI',
+          accent: poi.accent || '#c485ff',
+          actionLabel: null,
+        };
+      }
+      const dx = Math.round(surf.landerX - surf.rover.x);
+      return {
+        stepTag: `SURFACE COMPLETE · ${surf.body.name.toUpperCase()}`,
+        title: 'Ascend to Orbit',
+        detail: Math.abs(dx) < 120
+          ? 'At ASTRALIS-IV Lander. Press [E] to launch back into orbit.'
+          : `Return ${dx >= 0 ? 'EAST' : 'WEST'} (${Math.abs(dx)}m) to ASTRALIS-IV Lander and press [E].`,
+        targetBody: null,
+        targetSystem: this.currentSystem,
+        nextHopSystem: null,
+        hops: 0,
+        surfaceTargetX: surf.landerX,
+        surfaceTargetLabel: 'ASTRALIS-IV LANDER',
+        accent: '#38e8ff',
+        actionLabel: null,
+      };
+    }
+
+    // Post-victory free exploration
+    if (this.state.victoryAchieved) {
+      return {
+        stepTag: 'SILENT REACH AWAKENED · FREE EXPLORATION',
+        title: 'Explore the Silent Reach',
+        detail: 'All 5 Relays and the Gate are active. Survey remaining worlds and complete the Codex.',
+        targetBody: this.space.getSelectedBody(),
+        targetSystem: this.currentSystem,
+        nextHopSystem: null,
+        hops: 0,
+        accent: '#ffd66b',
+        actionLabel: 'STAR MAP [M]',
+      };
+    }
+
+    // Step-by-step opening mission in Helios Verge before Relay #1 is decoded
+    if (this.currentSystem.id === 0 && !relays.includes(0)) {
+      const veridia = this.currentSystem.bodies.find((b) => b.id === 's0_p1');
+      if (veridia && !veridia.scanned) {
+        return {
+          stepTag: 'STEP 1/3 · ACTIVE ORBITAL SCAN',
+          title: 'Scan Veridia Prime',
+          detail: 'Fly within scan range of Veridia Prime and hold [SPACE] until 100% unlocked.',
+          targetBody: veridia,
+          targetSystem: this.currentSystem,
+          nextHopSystem: null,
+          hops: 0,
+          accent: '#38e8ff',
+          actionLabel: 'TRACK TARGET',
+        };
+      }
+      if (veridia && !veridia.visitedSurface) {
+        return {
+          stepTag: 'STEP 2/3 · SURFACE DEPLOYMENT',
+          title: 'Land on Veridia Prime',
+          detail: 'Veridia Prime is unlocked! Approach orbit and press [E] to deploy Pathfinder-2.',
+          targetBody: veridia,
+          targetSystem: this.currentSystem,
+          nextHopSystem: null,
+          hops: 0,
+          accent: '#3ef5a3',
+          actionLabel: 'TRACK TARGET',
+        };
+      }
+      const relay0 = this.currentSystem.bodies.find((b) => b.kind === 'RELAY' && b.relayIndex === 0);
+      if (relay0) {
+        return {
+          stepTag: 'STEP 3/3 · HARMONIC RELAY 1/5',
+          title: 'Decode Harmonic Relay Alpha',
+          detail: 'Follow the waypoint arrow to Relay Alpha and press [E] to align Relay Key #1.',
+          targetBody: relay0,
+          targetSystem: this.currentSystem,
+          nextHopSystem: null,
+          hops: 0,
+          accent: '#c485ff',
+          actionLabel: 'TRACK TARGET',
+        };
+      }
+    }
+
+    // Check if current system has an undecoded Relay
+    const localRelay = this.currentSystem.bodies.find(
+      (b) => b.kind === 'RELAY' && !relays.includes(b.relayIndex),
+    );
+    if (localRelay) {
+      return {
+        stepTag: `HARMONIC RELAY ${relayCount + 1}/5 · IN SYSTEM`,
+        title: `Decode ${localRelay.name}`,
+        detail: localRelay.scanned
+          ? 'Approach within docking range and press [E] to transmit the harmonic key.'
+          : 'Follow waypoint arrow. Hold [SPACE] to scan or press [E] in range to decode.',
+        targetBody: localRelay,
+        targetSystem: this.currentSystem,
+        nextHopSystem: null,
+        hops: 0,
+        accent: '#c485ff',
+        actionLabel: 'TRACK TARGET',
+      };
+    }
+
+    // Otherwise locate the nearest system containing an undecoded Relay
+    if (relayCount < 5) {
+      let best = null;
+      for (const sys of this.galaxy.systems) {
+        const rb = sys.bodies.find((b) => b.kind === 'RELAY' && !relays.includes(b.relayIndex));
+        if (!rb) continue;
+        const path = this._findShortestPath(this.currentSystem.id, sys.id);
+        const hops = Math.max(1, path.length - 1);
+        if (!best || hops < best.hops || (hops === best.hops && rb.relayIndex < best.relayIndex)) {
+          best = { sys, rb, path, hops, relayIndex: rb.relayIndex };
+        }
+      }
+      if (best) {
+        const nextHop = this.galaxy.systems[best.path[1]] || best.sys;
+        return {
+          stepTag: `HARMONIC RELAYS ${relayCount}/5 · ${best.hops} HOP${best.hops > 1 ? 'S' : ''}`,
+          title: `Chart Course to ${best.sys.name}`,
+          detail: best.hops === 1
+            ? `Open Star Map [M] and warp to ${best.sys.name} to decode ${best.rb.name}.`
+            : `Open Star Map [M] and jump via ${nextHop.name} toward ${best.sys.name}.`,
+          targetBody: this.space.getSelectedBody(),
+          targetSystem: best.sys,
+          nextHopSystem: nextHop,
+          hops: best.hops,
+          accent: '#c485ff',
+          actionLabel: 'STAR MAP [M]',
+        };
+      }
+    }
+
+    // All 5 Relays decoded -> Aethelgard Terminus Silent Reach Gate!
+    const gateBody = this.currentSystem.bodies.find((b) => b.kind === 'GATE');
+    if (gateBody) {
+      return {
+        stepTag: 'FINAL OBJECTIVE · ALL 5 RELAYS ACTIVE',
+        title: 'Awaken the Silent Reach Gate',
+        detail: 'Approach the ancient hypergate and press [E] to transmit the 5-Relay Chord.',
+        targetBody: gateBody,
+        targetSystem: this.currentSystem,
+        nextHopSystem: null,
+        hops: 0,
+        accent: '#ffd66b',
+        actionLabel: 'TRACK TARGET',
+      };
+    }
+
+    const terminus = this.galaxy.systems[17];
+    const path = this._findShortestPath(this.currentSystem.id, 17);
+    const hops = Math.max(1, path.length - 1);
+    const nextHop = this.galaxy.systems[path[1]] || terminus;
+    return {
+      stepTag: `FINAL OBJECTIVE · ${hops} HOP${hops > 1 ? 'S' : ''}`,
+      title: 'Jump to Aethelgard Terminus',
+      detail: `All 5 Relays decoded! Open Star Map [M] and route via ${nextHop.name}.`,
+      targetBody: this.space.getSelectedBody(),
+      targetSystem: terminus,
+      nextHopSystem: nextHop,
+      hops,
+      accent: '#ffd66b',
+      actionLabel: 'STAR MAP [M]',
+    };
   }
 
   addCodexEntry(entry) {
@@ -388,7 +643,8 @@ class AstralisGame {
       }
 
       if (this.mode === 'SPACE') {
-        if (e.code === 'KeyE') this.space.tryContextInteract();
+        if (e.code === 'KeyV') this.toggleViewMode();
+        else if (e.code === 'KeyE') this.space.tryContextInteract();
         else if (e.code === 'KeyH' || e.code === 'Tab') this.space.cycleTarget();
         else if (e.code === 'Equal' || e.code === 'NumpadAdd') this.space.adjustZoom(-1);
         else if (e.code === 'Minus' || e.code === 'NumpadSubtract') this.space.adjustZoom(1);
@@ -419,8 +675,12 @@ class AstralisGame {
         const rect = this.canvas.getBoundingClientRect();
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
-        const world = this.space.screenToWorld(sx, sy, this.viewW, this.viewH);
-        this.space.handleClick(world.x, world.y, e.button === 2);
+        if (this.viewMode === 'COCKPIT') {
+          this.space.handleCockpitClick(sx, sy, e.button === 2);
+        } else {
+          const world = this.space.screenToWorld(sx, sy, this.viewW, this.viewH);
+          this.space.handleClick(world.x, world.y, e.button === 2);
+        }
       }
     });
 
@@ -442,6 +702,7 @@ class AstralisGame {
     const dt = Math.min(0.05, Math.max(0.001, (now - this._lastTime) / 1000));
     this._lastTime = now;
     this.time += dt;
+    this.viewFlash = Math.max(0, this.viewFlash - dt * 3.4);
 
     // Warp jump transition
     if (this.warpAnim.active) {
@@ -472,13 +733,25 @@ class AstralisGame {
     // Render active viewport
     if (this.mode === 'SURFACE' && this.surface) {
       this.surface.render(this.ctx, this.viewW, this.viewH);
+    } else if (this.mode !== 'TITLE' && this.viewMode === 'COCKPIT') {
+      this.renderer.renderCockpit(this.ctx, this.viewW, this.viewH, this);
     } else {
       this.renderer.renderSpace(this.ctx, this.viewW, this.viewH, this);
     }
 
+    // Subtle crisp optical transition flash when switching views
+    if (this.viewFlash > 0.01) {
+      this.ctx.save();
+      this.ctx.fillStyle = `rgba(56, 232, 255, ${this.viewFlash * 0.16})`;
+      this.ctx.fillRect(0, 0, this.viewW, this.viewH);
+      this.ctx.restore();
+    }
+
     // Render Tactical Minimap & Refresh HUD
     if (this.mode !== 'TITLE') {
-      this.renderer.renderMinimap(this.minimapCtx, this.minimapCanvas.width, this.minimapCanvas.height, this);
+      if (this.mode === 'SURFACE' || this.viewMode !== 'COCKPIT') {
+        this.renderer.renderMinimap(this.minimapCtx, this.minimapCanvas.width, this.minimapCanvas.height, this);
+      }
       this.ui.updateHUD(now);
     }
 
@@ -487,8 +760,11 @@ class AstralisGame {
 
   _exposeDebugHandle() {
     window.__ASTRALIS__ = {
+      game: this,
+      setViewMode: (m) => this.setViewMode(m),
       getState: () => ({
         mode: this.mode,
+        viewMode: this.viewMode,
         system: this.currentSystem.name,
         systemId: this.currentSystem.id,
         resources: { ...this.state.resources },
@@ -496,9 +772,34 @@ class AstralisGame {
         relaysDecoded: [...this.state.relaysDecoded],
         codexCount: this.state.codex.length,
         ship: { ...this.space.ship },
-        rover: this.surface ? { ...this.surface.rover } : null,
+        rover: this.surface ? { ...this.surface.rover, biome: this.surface.body.biomeKey } : null,
+        selectedBodyId: this.space.selectedBodyId,
+        scanningBodyId: this.space.scanningBodyId,
       }),
-      listBodies: () => this.currentSystem.bodies.map((b) => ({ id: b.id, name: b.name, kind: b.kind, landable: b.landable, scanned: b.scanned })),
+      getObjective: () => {
+        const obj = this.getActiveObjective();
+        return {
+          stepTag: obj.stepTag,
+          title: obj.title,
+          detail: obj.detail,
+          targetBodyName: obj.targetBody ? obj.targetBody.name : null,
+          targetSystemName: obj.targetSystem ? obj.targetSystem.name : null,
+        };
+      },
+      listBodies: () => this.currentSystem.bodies.map((b) => ({
+        id: b.id,
+        name: b.name,
+        kind: b.kind,
+        biomeKey: b.biomeKey,
+        biomeLabel: b.biomeLabel,
+        landable: b.landable,
+        scanned: b.scanned,
+        scanProgress: b.scanProgress,
+        edgeDist: Math.round(this.space.getEdgeDistance(b)),
+        inScanRange: this.space.isInScanRange(b),
+        inInteractRange: this.space.isInInteractRange(b),
+        canLand: this.space.canLandOn(b),
+      })),
     };
   }
 }

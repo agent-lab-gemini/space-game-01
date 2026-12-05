@@ -13,6 +13,10 @@ export class SpaceController {
       vy: 0,
       angle: -0.65,
       thrust: 0,
+      roll: 0,
+      pitch: 0,
+      yawRate: 0,
+      speed: 0,
     };
     this.camera = {
       x: 280,
@@ -30,7 +34,12 @@ export class SpaceController {
     this.particles = [];
     this.pickups = [];
     this.floatTexts = [];
+    this.scanPulses = [];
+    this.cockpitProjectedBodies = [];
+    this.scanPulseEnergy = 0;
     this.scanPingTimer = 0;
+    this.idlePingCooldown = 0;
+    this.manualScanHold = false;
     this.solarFlare = { active: false, phase: 'IDLE', timer: 14, radius: 0, hit: false };
     this.damageCooldown = 0;
   }
@@ -39,10 +48,12 @@ export class SpaceController {
     this.particles = [];
     this.pickups = [];
     this.floatTexts = [];
+    this.scanPulses = [];
     this.autopilot = null;
     this.beamActive = false;
     this.miningTarget = null;
     this.scanningBodyId = null;
+    this.manualScanHold = false;
     this.solarFlare = { active: false, phase: 'IDLE', timer: 15, radius: 0, hit: false };
 
     const first = system.bodies[0];
@@ -64,6 +75,45 @@ export class SpaceController {
     }
     this.camera.x = this.ship.x + 30;
     this.camera.y = this.ship.y - 15;
+  }
+
+  getEdgeDistance(body) {
+    if (!body) return Infinity;
+    return Math.max(0, dist(this.ship.x, this.ship.y, body.x, body.y) - body.radius);
+  }
+
+  getScanRange() {
+    return getComputedStats(this.game.state.upgrades).scanRange;
+  }
+
+  getInteractRange() {
+    // Always at least scanRange so any newly scanned & unlocked planet is immediately landable on pressing E
+    return Math.max(240, this.getScanRange());
+  }
+
+  isInScanRange(body) {
+    return Boolean(body && this.getEdgeDistance(body) <= this.getScanRange());
+  }
+
+  isInInteractRange(body) {
+    return Boolean(body && this.getEdgeDistance(body) <= this.getInteractRange());
+  }
+
+  canLandOn(body) {
+    return Boolean(body && body.landable && body.scanned && this.isInInteractRange(body));
+  }
+
+  emitRadarPulse(x, y, maxR, color = '#38e8ff') {
+    this.scanPulseEnergy = 1.0;
+    this.scanPulses.push({
+      x,
+      y,
+      r: 14,
+      maxR,
+      color,
+      life: 0.72,
+      maxLife: 0.72,
+    });
   }
 
   addFloatText(x, y, text, color = '#38e8ff') {
@@ -138,6 +188,29 @@ export class SpaceController {
     this.game.audio.playClick();
   }
 
+  handleCockpitClick(sx, sy, isRightClick = false) {
+    if (!this.cockpitProjectedBodies || !this.cockpitProjectedBodies.length) return;
+    let best = null;
+    let bestD = Infinity;
+    for (const item of this.cockpitProjectedBodies) {
+      const hitR = Math.max(item.r + 18, 34);
+      const d = dist(sx, sy, item.sx, item.sy);
+      if (d <= hitR && d < bestD) {
+        bestD = d;
+        best = item.body;
+      }
+    }
+    if (best) {
+      const already = this.selectedBodyId === best.id;
+      this.selectedBodyId = best.id;
+      this.game.audio.playClick();
+      if (already || isRightClick) {
+        this.autopilot = { x: best.x, y: best.y, bodyId: best.id, stopDist: best.radius + 78 };
+        this.addFloatText(best.x, best.y - best.radius - 16, `AUTOPILOT: ${best.name.toUpperCase()}`, '#38e8ff');
+      }
+    }
+  }
+
   adjustZoom(delta) {
     this.camera.targetZoom = clamp(this.camera.targetZoom * (delta > 0 ? 0.88 : 1.14), 0.42, 1.75);
   }
@@ -147,12 +220,35 @@ export class SpaceController {
     const stats = getComputedStats(this.game.state.upgrades);
     const res = this.game.state.resources;
     const interactive = this.game.mode === 'SPACE';
+    const isCockpit = this.game.viewMode === 'COCKPIT';
 
-    // 1. Update slow graceful orbital motion
+    // 1. Update slow graceful orbital motion for planets, moons, and comets
     for (const b of sys.bodies) {
       b.angle += b.orbitSpeed * dt;
       b.x = Math.cos(b.angle) * b.orbitRadius;
       b.y = Math.sin(b.angle) * b.orbitRadius;
+      if (b.moons && b.moons.length) {
+        for (const m of b.moons) {
+          m.angle += m.orbitSpeed * dt;
+          m.x = b.x + Math.cos(m.angle) * m.orbitRadius;
+          m.y = b.y + Math.sin(m.angle) * m.orbitRadius;
+        }
+      }
+    }
+    if (sys.comets && sys.comets.length) {
+      for (const c of sys.comets) {
+        const prevX = c.x;
+        const prevY = c.y;
+        c.angle += c.speed * dt;
+        const lx = Math.cos(c.angle) * c.semiMajor - c.semiMajor * c.ecc * 0.55;
+        const ly = Math.sin(c.angle) * c.semiMinor;
+        const cp = Math.cos(c.periAngle);
+        const sp = Math.sin(c.periAngle);
+        c.x = lx * cp - ly * sp;
+        c.y = lx * sp + ly * cp;
+        c.vx = (c.x - prevX) / Math.max(0.001, dt);
+        c.vy = (c.y - prevY) / Math.max(0.001, dt);
+      }
     }
 
     // 2. Title screen live camera showcase
@@ -173,67 +269,148 @@ export class SpaceController {
     }
 
     this.damageCooldown = Math.max(0, this.damageCooldown - dt);
+    this.scanPulseEnergy = Math.max(0, this.scanPulseEnergy - dt * 1.45);
 
-    // 3. Direct WASD / Arrow steering (cancels autopilot when pressed)
-    let ax = 0;
-    let ay = 0;
-    if (keys.has('KeyW') || keys.has('ArrowUp')) ay -= 1;
-    if (keys.has('KeyS') || keys.has('ArrowDown')) ay += 1;
-    if (keys.has('KeyA') || keys.has('ArrowLeft')) ax -= 1;
-    if (keys.has('KeyD') || keys.has('ArrowRight')) ax += 1;
-
-    if (ax !== 0 || ay !== 0) {
-      this.autopilot = null;
-    }
-
+    // 3. WASD / Arrow steering (first-person yaw+thrust in COCKPIT mode; top-down vector flight in ORBITAL mode)
+    const prevAngle = this.ship.angle;
     let thrusting = false;
-    if (ax !== 0 || ay !== 0) {
-      const mag = Math.hypot(ax, ay);
-      ax /= mag;
-      ay /= mag;
-      const hasFuel = res.fuel > 0;
-      const accel = hasFuel ? stats.shipAccel : stats.shipAccel * 0.38; // Backup solar-ion limp mode so player is never soft-locked!
-      this.ship.vx += ax * accel * dt;
-      this.ship.vy += ay * accel * dt;
-      const desired = Math.atan2(ay, ax);
-      this.ship.angle = wrapAngle(this.ship.angle + angleDiff(this.ship.angle, desired) * Math.min(1, dt * 9.5));
-      this.ship.thrust = 1;
-      thrusting = true;
-      if (hasFuel) {
-        res.fuel = Math.max(0, res.fuel - 0.62 * stats.fuelBurnMult * dt);
-      }
-    } else if (this.autopilot) {
-      // Update target position if tracking a moving body
-      if (this.autopilot.bodyId) {
-        const tb = sys.bodies.find((b) => b.id === this.autopilot.bodyId);
-        if (tb) {
-          this.autopilot.x = tb.x;
-          this.autopilot.y = tb.y;
-        }
-      }
-      const dx = this.autopilot.x - this.ship.x;
-      const dy = this.autopilot.y - this.ship.y;
-      const d = Math.hypot(dx, dy);
-      if (d <= this.autopilot.stopDist) {
+    let targetRoll = 0;
+    let targetPitch = 0;
+
+    if (isCockpit) {
+      let yawInput = 0;
+      let throttleInput = 0;
+      if (keys.has('KeyA') || keys.has('ArrowLeft')) yawInput -= 1;
+      if (keys.has('KeyD') || keys.has('ArrowRight')) yawInput += 1;
+      if (keys.has('KeyW') || keys.has('ArrowUp')) throttleInput += 1;
+      if (keys.has('KeyS') || keys.has('ArrowDown')) throttleInput -= 1;
+
+      if (yawInput !== 0 || throttleInput !== 0) {
         this.autopilot = null;
-        this.ship.thrust = 0;
+      }
+
+      if (yawInput !== 0) {
+        this.ship.yawRate = lerp(this.ship.yawRate, yawInput * 1.85, Math.min(1, dt * 7.5));
+        targetRoll = yawInput * 0.22;
       } else {
-        const desired = Math.atan2(dy, dx);
-        this.ship.angle = wrapAngle(this.ship.angle + angleDiff(this.ship.angle, desired) * Math.min(1, dt * 8));
+        this.ship.yawRate = lerp(this.ship.yawRate, 0, Math.min(1, dt * 8));
+      }
+      this.ship.angle = wrapAngle(this.ship.angle + this.ship.yawRate * dt);
+
+      if (throttleInput !== 0) {
         const hasFuel = res.fuel > 0;
-        const factor = clamp((d - this.autopilot.stopDist) / 140, 0.25, 1);
-        const accel = (hasFuel ? stats.shipAccel : stats.shipAccel * 0.38) * factor;
-        this.ship.vx += (dx / d) * accel * dt;
-        this.ship.vy += (dy / d) * accel * dt;
-        this.ship.thrust = factor;
+        const accel = (hasFuel ? stats.shipAccel : stats.shipAccel * 0.38) * (throttleInput > 0 ? 1 : 0.65);
+        this.ship.vx += Math.cos(this.ship.angle) * throttleInput * accel * dt;
+        this.ship.vy += Math.sin(this.ship.angle) * throttleInput * accel * dt;
+        this.ship.thrust = throttleInput > 0 ? 1 : 0.35;
+        targetPitch = throttleInput > 0 ? -0.11 : 0.08;
         thrusting = true;
         if (hasFuel) {
-          res.fuel = Math.max(0, res.fuel - 0.55 * factor * stats.fuelBurnMult * dt);
+          res.fuel = Math.max(0, res.fuel - 0.62 * stats.fuelBurnMult * dt);
         }
+      } else if (this.autopilot) {
+        if (this.autopilot.bodyId) {
+          const tb = sys.bodies.find((b) => b.id === this.autopilot.bodyId);
+          if (tb) {
+            this.autopilot.x = tb.x;
+            this.autopilot.y = tb.y;
+          }
+        }
+        const dx = this.autopilot.x - this.ship.x;
+        const dy = this.autopilot.y - this.ship.y;
+        const d = Math.hypot(dx, dy);
+        if (d <= this.autopilot.stopDist) {
+          this.autopilot = null;
+          this.ship.thrust = 0;
+        } else {
+          const desired = Math.atan2(dy, dx);
+          const diff = angleDiff(this.ship.angle, desired);
+          this.ship.angle = wrapAngle(this.ship.angle + diff * Math.min(1, dt * 5.2));
+          targetRoll = clamp(diff * 0.45, -0.22, 0.22);
+          const hasFuel = res.fuel > 0;
+          const factor = clamp((d - this.autopilot.stopDist) / 140, 0.25, 1);
+          const accel = (hasFuel ? stats.shipAccel : stats.shipAccel * 0.38) * factor;
+          this.ship.vx += (dx / d) * accel * dt;
+          this.ship.vy += (dy / d) * accel * dt;
+          this.ship.thrust = factor;
+          targetPitch = -0.07 * factor;
+          thrusting = true;
+          if (hasFuel) {
+            res.fuel = Math.max(0, res.fuel - 0.55 * factor * stats.fuelBurnMult * dt);
+          }
+        }
+      } else {
+        this.ship.thrust = lerp(this.ship.thrust, 0, dt * 8);
       }
     } else {
-      this.ship.thrust = lerp(this.ship.thrust, 0, dt * 8);
+      let ax = 0;
+      let ay = 0;
+      if (keys.has('KeyW') || keys.has('ArrowUp')) ay -= 1;
+      if (keys.has('KeyS') || keys.has('ArrowDown')) ay += 1;
+      if (keys.has('KeyA') || keys.has('ArrowLeft')) ax -= 1;
+      if (keys.has('KeyD') || keys.has('ArrowRight')) ax += 1;
+
+      if (ax !== 0 || ay !== 0) {
+        this.autopilot = null;
+      }
+
+      if (ax !== 0 || ay !== 0) {
+        const mag = Math.hypot(ax, ay);
+        ax /= mag;
+        ay /= mag;
+        const hasFuel = res.fuel > 0;
+        const accel = hasFuel ? stats.shipAccel : stats.shipAccel * 0.38;
+        this.ship.vx += ax * accel * dt;
+        this.ship.vy += ay * accel * dt;
+        const desired = Math.atan2(ay, ax);
+        const diff = angleDiff(this.ship.angle, desired);
+        this.ship.angle = wrapAngle(this.ship.angle + diff * Math.min(1, dt * 9.5));
+        targetRoll = clamp(diff * 0.35, -0.2, 0.2);
+        targetPitch = -0.08;
+        this.ship.thrust = 1;
+        thrusting = true;
+        if (hasFuel) {
+          res.fuel = Math.max(0, res.fuel - 0.62 * stats.fuelBurnMult * dt);
+        }
+      } else if (this.autopilot) {
+        if (this.autopilot.bodyId) {
+          const tb = sys.bodies.find((b) => b.id === this.autopilot.bodyId);
+          if (tb) {
+            this.autopilot.x = tb.x;
+            this.autopilot.y = tb.y;
+          }
+        }
+        const dx = this.autopilot.x - this.ship.x;
+        const dy = this.autopilot.y - this.ship.y;
+        const d = Math.hypot(dx, dy);
+        if (d <= this.autopilot.stopDist) {
+          this.autopilot = null;
+          this.ship.thrust = 0;
+        } else {
+          const desired = Math.atan2(dy, dx);
+          const diff = angleDiff(this.ship.angle, desired);
+          this.ship.angle = wrapAngle(this.ship.angle + diff * Math.min(1, dt * 8));
+          targetRoll = clamp(diff * 0.35, -0.2, 0.2);
+          const hasFuel = res.fuel > 0;
+          const factor = clamp((d - this.autopilot.stopDist) / 140, 0.25, 1);
+          const accel = (hasFuel ? stats.shipAccel : stats.shipAccel * 0.38) * factor;
+          this.ship.vx += (dx / d) * accel * dt;
+          this.ship.vy += (dy / d) * accel * dt;
+          this.ship.thrust = factor;
+          targetPitch = -0.06 * factor;
+          thrusting = true;
+          if (hasFuel) {
+            res.fuel = Math.max(0, res.fuel - 0.55 * factor * stats.fuelBurnMult * dt);
+          }
+        }
+      } else {
+        this.ship.thrust = lerp(this.ship.thrust, 0, dt * 8);
+      }
+      this.ship.yawRate = angleDiff(prevAngle, this.ship.angle) / Math.max(0.001, dt);
     }
+
+    this.ship.roll = lerp(this.ship.roll, targetRoll, Math.min(1, dt * 6.5));
+    this.ship.pitch = lerp(this.ship.pitch, targetPitch, Math.min(1, dt * 6.5));
 
     // Gentle inertial flight-assist damping
     const damping = Math.pow(thrusting ? 0.42 : 0.14, dt);
@@ -245,6 +422,7 @@ export class SpaceController {
       this.ship.vx = (this.ship.vx / spd) * stats.shipMaxSpeed;
       this.ship.vy = (this.ship.vy / spd) * stats.shipMaxSpeed;
     }
+    this.ship.speed = Math.hypot(this.ship.vx, this.ship.vy);
 
     this.ship.x += this.ship.vx * dt;
     this.ship.y += this.ship.vy * dt;
@@ -296,13 +474,20 @@ export class SpaceController {
     // 6. Hazards: Solar Flares & Sentinel Drones
     this._updateHazards(dt, sys, stats);
 
-    // 7. Particles & float text
+    // 7. Particles, radar pulses & float text
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.life -= dt;
       if (p.life <= 0) this.particles.splice(i, 1);
+    }
+    for (let i = this.scanPulses.length - 1; i >= 0; i--) {
+      const sp = this.scanPulses[i];
+      sp.life -= dt;
+      const t = 1 - Math.max(0, sp.life / sp.maxLife);
+      sp.r = lerp(14, sp.maxR, t);
+      if (sp.life <= 0) this.scanPulses.splice(i, 1);
     }
     for (let i = this.floatTexts.length - 1; i >= 0; i--) {
       const ft = this.floatTexts[i];
@@ -322,19 +507,27 @@ export class SpaceController {
   _updateScanAndMining(dt, spaceHeld, mouse, stats) {
     const sys = this.game.currentSystem;
     const res = this.game.state.resources;
+    const activeScanInput = spaceHeld || this.manualScanHold;
     this.beamActive = false;
     this.beamTargetPos = null;
     this.miningTarget = null;
     this.scanningBodyId = null;
+    this.idlePingCooldown = Math.max(0, this.idlePingCooldown - dt);
 
-    // Find closest scannable body in range
+    // Find closest body and closest unscanned body in scan range
     let nearestBody = null;
     let nearestBodyD = Infinity;
+    let nearestUnscanned = null;
+    let nearestUnscannedD = Infinity;
     for (const b of sys.bodies) {
-      const d = dist(this.ship.x, this.ship.y, b.x, b.y) - b.radius;
+      const d = this.getEdgeDistance(b);
       if (d < nearestBodyD) {
         nearestBodyD = d;
         nearestBody = b;
+      }
+      if (!b.scanned && d <= stats.scanRange && d < nearestUnscannedD) {
+        nearestUnscannedD = d;
+        nearestUnscanned = b;
       }
     }
 
@@ -343,7 +536,14 @@ export class SpaceController {
       this.selectedBodyId = nearestBody.id;
     }
 
-    // Priority 1: Mining nearby asteroid when Space or mouse hold
+    // Prefer selected unscanned body if it is in scan range
+    const selected = this.getSelectedBody();
+    const scanTarget = (selected && !selected.scanned && this.isInScanRange(selected))
+      ? selected
+      : nearestUnscanned;
+    const scanTargetD = scanTarget ? this.getEdgeDistance(scanTarget) : Infinity;
+
+    // Find nearest mineable asteroid in beam range
     let nearestAst = null;
     let nearestAstD = Infinity;
     for (const ast of sys.asteroids) {
@@ -355,6 +555,36 @@ export class SpaceController {
       }
     }
 
+    // Priority 1: Active Manual Quantum Scanning when holding [SPACE] (or Scan button) in range of an unscanned body
+    const preferScanOverMine = scanTarget && activeScanInput && (!nearestAst || scanTarget === selected || scanTargetD <= nearestAstD);
+    if (preferScanOverMine) {
+      this.game.audio.setBeam(false);
+      this.scanningBodyId = scanTarget.id;
+      this.selectedBodyId = scanTarget.id;
+      const rate = 0.68 * stats.scanSpeed;
+      scanTarget.scanProgress = Math.min(1, scanTarget.scanProgress + rate * dt);
+
+      this.scanPingTimer -= dt;
+      if (this.scanPingTimer <= 0) {
+        this.scanPingTimer = 0.36;
+        this.emitRadarPulse(this.ship.x, this.ship.y, Math.max(stats.scanRange, dist(this.ship.x, this.ship.y, scanTarget.x, scanTarget.y) + scanTarget.radius), '#38e8ff');
+        this.game.audio.playScanPing();
+      }
+
+      if (scanTarget.scanProgress >= 1) {
+        scanTarget.scanned = true;
+        this.scanningBodyId = null;
+        this.emitRadarPulse(scanTarget.x, scanTarget.y, scanTarget.radius + 115, '#3ef5a3');
+        this.spawnParticles(scanTarget.x, scanTarget.y, 18, '#3ef5a3', 110, 3.2, 0.7);
+        this.game.onBodyScanned(scanTarget);
+      }
+      return;
+    }
+
+    // Reset ping timer so next SPACE press fires a radar pulse immediately
+    this.scanPingTimer = Math.min(this.scanPingTimer, 0);
+
+    // Priority 2: Mining nearby asteroid when Space or mouse hold
     if (nearestAst && (spaceHeld || mouse.down)) {
       this.beamActive = true;
       this.beamKind = 'MINE';
@@ -388,18 +618,21 @@ export class SpaceController {
       return;
     }
 
-    // Priority 2: Gas Giant Deuterium Fuel Skimming when close and holding Space
-    if (nearestBody && nearestBody.skimmable && nearestBodyD <= 145 && spaceHeld && nearestBody.fuelLeft > 0 && res.fuel < stats.maxFuel) {
+    // Priority 3: Gas Giant Deuterium Fuel Skimming (after scanned, when close and holding Space)
+    const skimTarget = (selected && selected.skimmable && selected.scanned && this.isInInteractRange(selected))
+      ? selected
+      : (nearestBody && nearestBody.skimmable && nearestBody.scanned && this.isInInteractRange(nearestBody) ? nearestBody : null);
+    if (skimTarget && spaceHeld && skimTarget.fuelLeft > 0 && res.fuel < stats.maxFuel) {
       this.beamActive = true;
       this.beamKind = 'SKIM';
       this.beamTargetPos = {
-        x: nearestBody.x + Math.cos(Math.atan2(this.ship.y - nearestBody.y, this.ship.x - nearestBody.x)) * nearestBody.radius * 0.85,
-        y: nearestBody.y + Math.sin(Math.atan2(this.ship.y - nearestBody.y, this.ship.x - nearestBody.x)) * nearestBody.radius * 0.85,
+        x: skimTarget.x + Math.cos(Math.atan2(this.ship.y - skimTarget.y, this.ship.x - skimTarget.x)) * skimTarget.radius * 0.85,
+        y: skimTarget.y + Math.sin(Math.atan2(this.ship.y - skimTarget.y, this.ship.x - skimTarget.x)) * skimTarget.radius * 0.85,
       };
       this.game.audio.setBeam(true, 175);
-      const gain = Math.min(nearestBody.fuelLeft, 18 * dt, stats.maxFuel - res.fuel);
+      const gain = Math.min(skimTarget.fuelLeft, 18 * dt, stats.maxFuel - res.fuel);
       res.fuel += gain;
-      nearestBody.fuelLeft -= gain;
+      skimTarget.fuelLeft -= gain;
       if (Math.random() < 0.35) {
         this.spawnParticles(this.beamTargetPos.x, this.beamTargetPos.y, 1, '#3ef5a3', 60, 2.5, 0.4);
       }
@@ -408,22 +641,14 @@ export class SpaceController {
 
     this.game.audio.setBeam(false);
 
-    // Priority 3: Quantum Scanning of nearby unscanned body (active boost with Space, or automatic gentle scan when close!)
-    if (nearestBody && !nearestBody.scanned && nearestBodyD <= stats.scanRange) {
-      const rate = (spaceHeld ? 0.52 : 0.24) * stats.scanSpeed;
-      this.scanningBodyId = nearestBody.id;
-      this.selectedBodyId = nearestBody.id;
-      nearestBody.scanProgress = Math.min(1, nearestBody.scanProgress + rate * dt);
-
-      this.scanPingTimer -= dt;
-      if (this.scanPingTimer <= 0) {
-        this.scanPingTimer = spaceHeld ? 0.45 : 0.9;
-        this.game.audio.playScanPing();
-      }
-
-      if (nearestBody.scanProgress >= 1) {
-        nearestBody.scanned = true;
-        this.game.onBodyScanned(nearestBody);
+    // Priority 4: Active radar sweep ping if pressing SPACE while out of scan range
+    if (activeScanInput && this.idlePingCooldown <= 0) {
+      this.idlePingCooldown = 0.72;
+      this.emitRadarPulse(this.ship.x, this.ship.y, stats.scanRange, '#38e8ff');
+      this.game.audio.playScanPing();
+      if (selected && !selected.scanned && !this.isInScanRange(selected)) {
+        const gap = Math.max(1, Math.round(this.getEdgeDistance(selected) - stats.scanRange));
+        this.addFloatText(this.ship.x, this.ship.y - 26, `MOVE ${gap} km CLOSER TO SCAN ${selected.name.toUpperCase()}`, '#38e8ff');
       }
     }
   }
@@ -533,21 +758,41 @@ export class SpaceController {
   tryContextInteract() {
     const target = this.getSelectedBody();
     const sys = this.game.currentSystem;
-    // Pick nearest interactable body within 190px of edge
-    let candidate = target;
-    const isNear = (b) => b && (dist(this.ship.x, this.ship.y, b.x, b.y) - b.radius <= 165);
-    if (!isNear(candidate)) {
-      candidate = sys.bodies.find((b) => isNear(b)) || null;
-    }
+    // Use the exact same interact/landing radius shown on HUD prompts
+    let candidate = this.isInInteractRange(target) ? target : null;
     if (!candidate) {
-      this.addFloatText(this.ship.x, this.ship.y - 24, 'FLY CLOSER TO INTERACT / LAND', '#ffb347');
+      let bestD = Infinity;
+      for (const b of sys.bodies) {
+        const d = this.getEdgeDistance(b);
+        if (d <= this.getInteractRange() && d < bestD) {
+          bestD = d;
+          candidate = b;
+        }
+      }
+    }
+
+    if (!candidate) {
+      if (target) {
+        const gap = Math.max(1, Math.round(this.getEdgeDistance(target) - this.getInteractRange()));
+        this.addFloatText(this.ship.x, this.ship.y - 24, `FLY ${gap} km CLOSER TO ${target.name.toUpperCase()}`, '#ffb347');
+      } else {
+        this.addFloatText(this.ship.x, this.ship.y - 24, 'FLY CLOSER TO INTERACT / LAND', '#ffb347');
+      }
       return;
     }
 
+    this.selectedBodyId = candidate.id;
+
     if (candidate.landable) {
+      if (!candidate.scanned) {
+        this.addFloatText(candidate.x, candidate.y - candidate.radius - 18, 'LOCKED · HOLD [SPACE] TO SCAN FIRST', '#38e8ff');
+        this.game.audio.playScanPing();
+        return;
+      }
       this.game.enterSurface(candidate);
       return;
     }
+
     if (candidate.encounterId) {
       if (candidate.encounterResolved && candidate.kind !== 'GATE') {
         this.addFloatText(candidate.x, candidate.y - candidate.radius - 16, 'ALREADY EXPLORED', '#3ef5a3');
@@ -556,8 +801,18 @@ export class SpaceController {
       this.game.openEncounter(candidate.encounterId, candidate);
       return;
     }
+
     if (candidate.skimmable) {
-      this.addFloatText(this.ship.x, this.ship.y - 24, 'HOLD [SPACE] TO SKIM DEUTERIUM', '#3ef5a3');
+      if (!candidate.scanned) {
+        this.addFloatText(candidate.x, candidate.y - candidate.radius - 16, 'ORBITAL SCAN ONLY · HOLD [SPACE] TO SCAN', '#ffb347');
+      } else if (candidate.fuelLeft > 0) {
+        this.addFloatText(candidate.x, candidate.y - candidate.radius - 16, 'ORBITAL SCAN ONLY · HOLD [SPACE] TO SKIM FUEL', '#3ef5a3');
+      } else {
+        this.addFloatText(candidate.x, candidate.y - candidate.radius - 16, 'ORBITAL SCAN ONLY (NON-LANDABLE)', '#ffb347');
+      }
+      return;
     }
+
+    this.addFloatText(candidate.x, candidate.y - candidate.radius - 16, 'ORBITAL SCAN ONLY (NON-LANDABLE)', '#ffb347');
   }
 }

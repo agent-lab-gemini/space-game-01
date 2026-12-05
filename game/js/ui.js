@@ -39,6 +39,7 @@ export class UIManager {
       resCredits: document.getElementById('res-credits'),
       resCargo: document.getElementById('res-cargo'),
 
+      btnView: document.getElementById('btn-view'),
       btnMap: document.getElementById('btn-map'),
       btnRefit: document.getElementById('btn-refit'),
       btnCodex: document.getElementById('btn-codex'),
@@ -53,6 +54,14 @@ export class UIManager {
       targetLore: document.getElementById('target-lore'),
       btnTargetAction: document.getElementById('btn-target-action'),
       btnCycleTarget: document.getElementById('btn-cycle-target'),
+
+      hudObjective: document.getElementById('hud-objective'),
+      objKicker: document.getElementById('obj-kicker'),
+      objTitle: document.getElementById('obj-title'),
+      objDesc: document.getElementById('obj-desc'),
+      objMeta: document.getElementById('obj-meta'),
+      objPips: document.getElementById('obj-pips'),
+      btnObjFocus: document.getElementById('btn-obj-focus'),
 
       liveLogList: document.getElementById('live-log-list'),
       btnOpenCodexLog: document.getElementById('btn-open-codex-log'),
@@ -114,6 +123,9 @@ export class UIManager {
       this.game.rerollSeed();
     });
 
+    if (this.el.btnView) {
+      this.el.btnView.addEventListener('click', () => this.game.toggleViewMode());
+    }
     this.el.btnMap.addEventListener('click', () => this.game.toggleModal('STARMAP'));
     this.el.btnRefit.addEventListener('click', () => this.game.toggleModal('REFIT'));
     this.el.btnCodex.addEventListener('click', () => this.game.toggleModal('CODEX'));
@@ -128,14 +140,56 @@ export class UIManager {
     this.el.btnCycleTarget.addEventListener('click', () => {
       if (this.game.mode === 'SPACE') this.game.space.cycleTarget();
     });
+
+    if (this.el.btnObjFocus) {
+      this.el.btnObjFocus.addEventListener('click', () => {
+        const obj = this.game.getActiveObjective();
+        this.game.audio.unlock();
+        this.game.audio.playClick();
+        if (this.game.mode === 'SPACE') {
+          if (obj.nextHopSystem || obj.actionLabel === 'STAR MAP [M]') {
+            this.game.toggleModal('STARMAP');
+            if (obj.nextHopSystem) {
+              this.selectedMapSystemId = obj.nextHopSystem.id;
+              this.renderStarMap();
+              this._renderStarMapDossier(obj.nextHopSystem);
+            }
+          } else if (obj.targetBody) {
+            const b = obj.targetBody;
+            this.game.space.selectedBodyId = b.id;
+            if (!this.game.space.isInInteractRange(b)) {
+              this.game.space.autopilot = { x: b.x, y: b.y, bodyId: b.id, stopDist: b.radius + 78 };
+              this.game.space.addFloatText(b.x, b.y - b.radius - 18, `TRACKING: ${b.name.toUpperCase()}`, '#c485ff');
+            }
+          }
+        }
+      });
+    }
+
+    this.el.btnTargetAction.addEventListener('mousedown', () => {
+      if (this.game.mode === 'SPACE') {
+        const b = this.game.space.getSelectedBody();
+        if (b && !b.scanned && this.game.space.isInScanRange(b)) {
+          this.game.space.manualScanHold = true;
+        }
+      }
+    });
+    window.addEventListener('mouseup', () => {
+      if (this.game.space) this.game.space.manualScanHold = false;
+    });
+
     this.el.btnTargetAction.addEventListener('click', () => {
       if (this.game.mode === 'SPACE') {
         const b = this.game.space.getSelectedBody();
         if (!b) return;
-        const d = dist(this.game.space.ship.x, this.game.space.ship.y, b.x, b.y) - b.radius;
-        if (d > 165) {
+        const inRange = this.game.space.isInInteractRange(b);
+        if (!inRange) {
           this.game.space.autopilot = { x: b.x, y: b.y, bodyId: b.id, stopDist: b.radius + 78 };
           this.game.space.addFloatText(b.x, b.y - b.radius - 18, 'AUTOPILOT ENGAGED', '#38e8ff');
+        } else if (!b.scanned && b.landable) {
+          this.game.space.emitRadarPulse(this.game.space.ship.x, this.game.space.ship.y, this.game.space.getScanRange(), '#38e8ff');
+          this.game.audio.playScanPing();
+          this.showToast('Active Scan Required', `Hold [SPACE] near ${b.name} to scan and unlock landing.`, 'cyan');
         } else {
           this.game.space.tryContextInteract();
         }
@@ -173,10 +227,22 @@ export class UIManager {
     this.el.seedLabel.textContent = `SECTOR SEED #${seed}`;
   }
 
+  syncViewMode(viewMode) {
+    const isCockpit = viewMode === 'COCKPIT' && this.game.mode === 'SPACE';
+    this.el.hud.classList.toggle('cockpit-mode', isCockpit);
+    if (this.el.btnView) {
+      const inSurface = this.game.mode === 'SURFACE';
+      this.el.btnView.style.display = inSurface ? 'none' : 'inline-flex';
+      this.el.btnView.textContent = viewMode === 'COCKPIT' ? '[V] ORBITAL' : '[V] COCKPIT';
+      this.el.btnView.classList.toggle('is-cockpit', viewMode === 'COCKPIT');
+    }
+  }
+
   syncModeVisibility(mode) {
     this.el.titleScreen.classList.toggle('hidden', mode !== 'TITLE');
     const inPlay = mode !== 'TITLE';
     this.el.hud.classList.toggle('hidden', !inPlay);
+    this.syncViewMode(this.game.viewMode || 'ORBITAL');
 
     this.el.starmapModal.classList.toggle('hidden', mode !== 'STARMAP');
     this.el.refitModal.classList.toggle('hidden', mode !== 'REFIT');
@@ -234,8 +300,16 @@ export class UIManager {
     this.el.sysSub.textContent = mode === 'SURFACE' && surface
       ? `${surface.biome.label} · ${currentSystem.name}`
       : `${currentSystem.star.label} · ${currentSystem.sectorName}`;
-    this.el.modeBadge.textContent = mode === 'SURFACE' ? 'SURFACE ROVER' : 'ORBITAL FLIGHT';
-    this.el.modeBadge.className = `badge ${mode === 'SURFACE' ? 'badge-emerald' : 'badge-cyan'}`;
+    if (mode === 'SURFACE') {
+      this.el.modeBadge.textContent = 'SURFACE ROVER';
+      this.el.modeBadge.className = 'badge badge-emerald';
+    } else if (this.game.viewMode === 'COCKPIT') {
+      this.el.modeBadge.textContent = 'COCKPIT VIEW';
+      this.el.modeBadge.className = 'badge badge-amber';
+    } else {
+      this.el.modeBadge.textContent = 'ORBITAL FLIGHT';
+      this.el.modeBadge.className = 'badge badge-cyan';
+    }
     this.el.relayBadge.textContent = `RELAYS ${state.relaysDecoded.length}/5`;
     this.el.relayBadge.className = `badge ${state.relaysDecoded.length >= 5 ? 'badge-emerald' : 'badge-violet'}`;
 
@@ -265,6 +339,36 @@ export class UIManager {
     this.el.resCredits.textContent = `${Math.floor(res.credits)}`;
     this.el.resCargo.textContent = `${cargoUsed(res)}/${stats.maxCargo}`;
 
+    // Next Objective Tracker HUD
+    if (this.el.hudObjective) {
+      const obj = this.game.getActiveObjective();
+      this.el.objKicker.textContent = obj.stepTag;
+      this.el.objKicker.style.color = obj.accent || '#c485ff';
+      this.el.objTitle.textContent = obj.title.toUpperCase();
+      this.el.objDesc.textContent = obj.detail;
+
+      if (mode === 'SURFACE' && surface) {
+        const distTxt = obj.surfaceTargetX !== undefined ? `${Math.round(Math.abs(obj.surfaceTargetX - surface.rover.x))}m TO WAYPOINT` : 'SURFACE OPS';
+        this.el.objMeta.textContent = distTxt;
+        this.el.btnObjFocus.style.display = 'none';
+      } else if (obj.targetBody) {
+        const od = Math.round(space.getEdgeDistance(obj.targetBody));
+        this.el.objMeta.textContent = `${obj.targetBody.name.toUpperCase()} · ${od} km`;
+        this.el.btnObjFocus.style.display = 'inline-flex';
+        this.el.btnObjFocus.textContent = obj.actionLabel === 'STAR MAP [M]' ? 'MAP [M]' : 'TRACK';
+      } else {
+        this.el.objMeta.textContent = obj.hops > 0 ? `${obj.hops} JUMP${obj.hops > 1 ? 'S' : ''} · RELAYS ${state.relaysDecoded.length}/5` : `RELAYS ${state.relaysDecoded.length}/5`;
+        this.el.btnObjFocus.style.display = 'inline-flex';
+        this.el.btnObjFocus.textContent = 'MAP [M]';
+      }
+
+      this.el.objPips.innerHTML = [0, 1, 2, 3, 4].map((idx) => {
+        const done = state.relaysDecoded.includes(idx);
+        const active = !done && idx === state.relaysDecoded.length;
+        return `<span class="obj-pip ${done ? 'done' : active ? 'active' : ''}" title="Harmonic Relay #${idx + 1}"></span>`;
+      }).join('');
+    }
+
     // Target Telemetry Panel
     if (mode === 'SURFACE' && surface) {
       this.el.targetName.textContent = surface.body.name.toUpperCase();
@@ -273,28 +377,39 @@ export class UIManager {
       this.el.targetDist.textContent = `${distLander}m FROM LANDER`;
       const remainingCrystals = surface.features.filter((f) => !f.depleted && (f.kind === 'CRYSTAL' || f.kind === 'ORE')).length;
       this.el.targetStatus.textContent = `${remainingCrystals} DEPOSITS ACTIVE`;
-      this.el.targetTags.innerHTML = `<span class="chip chip-emerald">GRAV ${surface.biome.gravity.toFixed(2)}G</span><span class="chip chip-amber">HAZARD ${surface.biome.hazard}</span>`;
-      this.el.targetLore.textContent = 'Drive with A/D, Jump-Jets with W, Core-Drill crystals with Space or Left Click. Return near Lander to recharge or ascend.';
+      this.el.targetTags.innerHTML = `<span class="chip chip-emerald">GRAV ${surface.biome.gravity.toFixed(2)}G</span><span class="chip chip-amber">${this._esc(surface.biome.hazardName || surface.biome.hazard)}</span>`;
+      this.el.targetLore.textContent = 'Drive with A/D, Jump-Jets with W, Core-Drill crystals with Space or Left Click. Follow the on-screen waypoint to biome POIs or Lander.';
+      this.el.btnTargetAction.disabled = false;
       this.el.btnTargetAction.textContent = surface.nearbyInteract ? surface.nearbyInteract.label : 'ASCEND TO ORBIT [E]';
       this.el.btnCycleTarget.style.display = 'none';
       this.el.controlsHint.textContent = 'A/D Drive · W Jump-Jets · Space/Click Core-Drill · E Interact/Ascend · U Refit · L Codex';
     } else {
       this.el.btnCycleTarget.style.display = 'inline-flex';
-      this.el.controlsHint.textContent = 'WASD Fly · Click Target/Nav · Space Scan/Mine · E Land/Interact · M Star Map · U Refit · L Codex';
+      this.el.controlsHint.textContent = 'WASD Fly · V Cockpit/Orbital · Click Target · Hold SPACE Scan/Mine · E Land · M Map · U Refit';
       const b = space.getSelectedBody();
       if (b) {
-        const d = Math.max(0, Math.round(dist(space.ship.x, space.ship.y, b.x, b.y) - b.radius));
+        const d = Math.round(space.getEdgeDistance(b));
+        const inInteract = space.isInInteractRange(b);
+        const inScan = space.isInScanRange(b);
         this.el.targetName.textContent = b.name.toUpperCase();
         this.el.targetType.textContent = b.biomeLabel;
         this.el.targetDist.textContent = `${d} km`;
         this.el.targetStatus.textContent = b.scanned
-          ? 'SURVEYED'
+          ? (b.landable ? 'UNLOCKED · LANDABLE' : 'SURVEYED')
           : b.scanProgress > 0
             ? `SCANNING ${Math.round(b.scanProgress * 100)}%`
-            : 'UNSCANNED';
+            : inScan
+              ? 'IN SCAN RANGE · HOLD [SPACE]'
+              : 'UNSCANNED';
 
         const chips = [];
-        if (b.landable) chips.push('<span class="chip chip-emerald">LANDABLE</span>');
+        if (b.landable) {
+          chips.push(b.scanned
+            ? '<span class="chip chip-emerald">LANDABLE · UNLOCKED</span>'
+            : '<span class="chip chip-amber">LANDABLE · SCAN TO UNLOCK</span>');
+        } else if (!b.encounterId) {
+          chips.push('<span class="chip chip-amber">ORBITAL SCAN ONLY</span>');
+        }
         if (b.skimmable) chips.push(`<span class="chip chip-cyan">FUEL SKIM ${Math.round(b.fuelLeft)}</span>`);
         if (b.kind === 'RELAY') chips.push(`<span class="chip chip-violet">${state.relaysDecoded.includes(b.relayIndex) ? 'DECODED' : 'RELAY KEY'}</span>`);
         if (b.kind === 'GATE') chips.push(`<span class="chip chip-violet">REQUIRES 5 RELAYS</span>`);
@@ -303,20 +418,29 @@ export class UIManager {
         this.el.targetTags.innerHTML = chips.join('');
         this.el.targetLore.textContent = b.lore;
 
-        if (d > 165) {
+        this.el.btnTargetAction.disabled = false;
+        if (!inInteract) {
           this.el.btnTargetAction.textContent = 'ENGAGE AUTOPILOT';
         } else if (b.landable) {
-          this.el.btnTargetAction.textContent = 'DEPLOY ROVER [E]';
+          this.el.btnTargetAction.textContent = b.scanned ? 'DEPLOY ROVER [E]' : 'HOLD [SPACE] TO SCAN';
         } else if (b.kind === 'RELAY') {
-          this.el.btnTargetAction.textContent = 'TUNE RELAY [E]';
+          this.el.btnTargetAction.textContent = state.relaysDecoded.includes(b.relayIndex) ? 'RELAY DECODED' : 'TUNE RELAY [E]';
         } else if (b.kind === 'GATE') {
           this.el.btnTargetAction.textContent = 'APPROACH GATE [E]';
         } else if (b.encounterId) {
-          this.el.btnTargetAction.textContent = 'INVESTIGATE [E]';
+          this.el.btnTargetAction.textContent = b.encounterResolved ? 'SALVAGED' : 'INVESTIGATE [E]';
         } else if (b.skimmable) {
-          this.el.btnTargetAction.textContent = 'HOLD [SPACE] TO SKIM';
+          if (!b.scanned) {
+            this.el.btnTargetAction.textContent = 'ORBITAL SCAN ONLY · HOLD [SPACE]';
+          } else if (b.fuelLeft > 0) {
+            this.el.btnTargetAction.textContent = 'ORBITAL SCAN ONLY · SKIM [SPACE]';
+          } else {
+            this.el.btnTargetAction.textContent = 'ORBITAL SCAN ONLY';
+            this.el.btnTargetAction.disabled = true;
+          }
         } else {
-          this.el.btnTargetAction.textContent = 'SCAN [SPACE]';
+          this.el.btnTargetAction.textContent = 'ORBITAL SCAN ONLY';
+          this.el.btnTargetAction.disabled = true;
         }
       }
     }
@@ -405,12 +529,17 @@ export class UIManager {
     }
 
     // Star nodes
+    const obj = this.game.getActiveObjective ? this.game.getActiveObjective() : null;
+    const objTargetSysId = obj && obj.targetSystem ? obj.targetSystem.id : -1;
+    const objNextHopId = obj && obj.nextHopSystem ? obj.nextHopSystem.id : -1;
     for (const s of systems) {
       const sx = s.mapX * w;
       const sy = s.mapY * h;
       const isCur = s.id === cur.id;
       const isSel = s.id === this.selectedMapSystemId;
       const isHov = s.id === this.hoveredSystemId;
+      const isObjTarget = s.id === objTargetSysId;
+      const isNextHop = s.id === objNextHopId;
       const relayDone = s.hasRelay && this.game.state.relaysDecoded.includes(s.relayIndex);
 
       // Glow
@@ -421,6 +550,18 @@ export class UIManager {
       ctx.beginPath();
       ctx.arc(sx, sy, isCur ? 26 : 16, 0, Math.PI * 2);
       ctx.fill();
+
+      // Objective / next-hop navigation ring
+      if (isObjTarget || isNextHop) {
+        ctx.save();
+        ctx.strokeStyle = isObjTarget ? '#ffd66b' : '#c485ff';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(sx, sy, 19, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
 
       // Relay or Gate outer diamond indicator
       if (s.hasRelay || s.hasGate) {
@@ -538,7 +679,7 @@ export class UIManager {
     this.el.refitStats.innerHTML = `
       <div class="stat-grid">
         <div><span>CRUISE SPEED</span><b>${Math.round(stats.shipMaxSpeed)} m/s</b></div>
-        <div><span>MAX FUEL</span><b>${stats.maxFuel}</b></div>
+        <div><span>DEUTERIUM FUEL</span><b>${Math.round(res.fuel)} / ${stats.maxFuel}</b></div>
         <div><span>HULL INTEGRITY</span><b>${Math.round(res.hull)} / ${stats.maxHull}</b></div>
         <div><span>CARGO HOLD</span><b>${cargoUsed(res)} / ${stats.maxCargo}</b></div>
         <div><span>SCANNER GAIN</span><b>${Math.round(stats.scanSpeed * 100)}%</b></div>
@@ -604,17 +745,25 @@ export class UIManager {
 
     this.el.refitCraft.innerHTML = CRAFT_RECIPES.map((rec) => {
       const ok = canAfford(res, rec.cost);
+      const status = rec.getStatus ? rec.getStatus(state, stats) : { label: '', isFull: false };
+      const canCraft = ok && !status.isFull;
       const costStr = Object.entries(rec.cost)
         .map(([k, v]) => `${v} ${k.toUpperCase()}`)
         .join(' · ');
       return `
-        <div class="craft-row">
+        <div class="craft-row ${status.isFull ? 'is-full' : ''}">
           <div>
-            <div class="craft-name">${rec.name}</div>
+            <div class="craft-head">
+              <span class="craft-name">${rec.name}</span>
+              ${status.label ? `<span class="craft-cap ${status.isFull ? 'cap-full' : ''}">${this._esc(status.label)}</span>` : ''}
+            </div>
             <div class="craft-desc">${rec.desc}</div>
             <div class="craft-cost">${costStr}</div>
           </div>
-          <button class="btn btn-sm ${ok ? 'btn-accent' : ''}" data-craft="${rec.id}" ${ok ? '' : 'disabled'}>SYNTHESIZE</button>
+          <div class="craft-actions">
+            ${status.isFull ? '<span class="craft-full-badge">FULL</span>' : ''}
+            <button class="btn btn-sm ${canCraft ? 'btn-accent' : ''}" data-craft="${rec.id}" ${canCraft ? '' : 'disabled'}>CRAFT</button>
+          </div>
         </div>
       `;
     }).join('');
@@ -622,7 +771,9 @@ export class UIManager {
     this.el.refitCraft.querySelectorAll('[data-craft]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const rec = CRAFT_RECIPES.find((r) => r.id === btn.getAttribute('data-craft'));
-        if (!rec || !canAfford(res, rec.cost)) return;
+        if (!rec) return;
+        const status = rec.getStatus ? rec.getStatus(state, getComputedStats(state.upgrades)) : { isFull: false };
+        if (status.isFull || !canAfford(res, rec.cost)) return;
         const outcome = rec.effect(state);
         if (!outcome.ok) {
           this.showToast('Fabrication Skipped', outcome.msg, 'amber');

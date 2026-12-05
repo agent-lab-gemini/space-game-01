@@ -1,6 +1,6 @@
 // Procedural 18-system sector generator for ASTRALIS: THE SILENT REACH.
 
-import { mulberry32, hashString, randRange, randInt, pick, dist } from './rng.js';
+import { mulberry32, hashString, randRange, randInt, pick, dist, clamp } from './rng.js';
 
 export const SECTORS = [
   { id: 'core', name: 'Core Frontier', color: '#38e8ff', danger: 0 },
@@ -37,6 +37,8 @@ export const BIOMES = {
     groundDeep: '#15252b',
     crystal: '#3ef5a3',
     hazard: 'LOW',
+    hazardName: 'SPORE UPDRAFTS',
+    poiLabel: 'ANCIENT MONOLITH',
     particles: 'SPORES',
     gravity: 0.95,
   },
@@ -53,6 +55,8 @@ export const BIOMES = {
     groundDeep: '#0d1d29',
     crystal: '#52ffbe',
     hazard: 'MODERATE',
+    hazardName: 'TOXIC SPORE VENTS',
+    poiLabel: 'BIO-MONOLITH',
     particles: 'SPORES',
     gravity: 0.9,
   },
@@ -69,8 +73,10 @@ export const BIOMES = {
     groundDeep: '#1c1238',
     crystal: '#c896ff',
     hazard: 'MODERATE',
+    hazardName: 'HARMONIC SURGES',
+    poiLabel: 'ENERGY NODE',
     particles: 'SHARDS',
-    gravity: 0.82,
+    gravity: 0.76,
   },
   VOLCANIC: {
     label: 'Volcanic Basalt World',
@@ -85,24 +91,46 @@ export const BIOMES = {
     groundDeep: '#1f1011',
     crystal: '#ff9a42',
     hazard: 'HIGH',
+    hazardName: 'MAGMA VENTS & HEAT',
+    poiLabel: 'THERMAL TAP',
     particles: 'ASH',
     gravity: 1.05,
   },
   FROZEN: {
-    label: 'Frozen Ocean Moon',
+    label: 'Cryo Glacial World',
     landable: true,
     palette: ['#1b3354', '#4073a3', '#8cc7eb', '#e8f8ff'],
     atmo: '#85dcff',
-    skyTop: '#061224',
-    skyMid: '#133154',
-    skyLow: '#366f9c',
-    groundTop: '#7cb5d9',
-    groundMid: '#436e91',
-    groundDeep: '#203854',
+    skyTop: '#051022',
+    skyMid: '#0f2d52',
+    skyLow: '#346e9c',
+    groundTop: '#8cc7eb',
+    groundMid: '#437399',
+    groundDeep: '#1d3654',
     crystal: '#6ef0ff',
     hazard: 'MODERATE',
+    hazardName: 'ICE DRIFT & CRYO-GEYSERS',
+    poiLabel: 'CRYO CORE',
     particles: 'SNOW',
     gravity: 0.78,
+  },
+  STORM_WRECK: {
+    label: 'Storm-Swept Wreck World',
+    landable: true,
+    palette: ['#182230', '#2c3d52', '#4f6478', '#9bc2d9'],
+    atmo: '#56c2ff',
+    skyTop: '#070b14',
+    skyMid: '#152033',
+    skyLow: '#2b3e57',
+    groundTop: '#4a5568',
+    groundMid: '#2d3748',
+    groundDeep: '#171d29',
+    crystal: '#ffb347',
+    hazard: 'HIGH',
+    hazardName: 'EM STORM ZONES',
+    poiLabel: 'SALVAGE BEACON',
+    particles: 'RAIN',
+    gravity: 1.02,
   },
   DESERT: {
     label: 'Arid Red Mesa',
@@ -117,6 +145,8 @@ export const BIOMES = {
     groundDeep: '#3d2116',
     crystal: '#ffd266',
     hazard: 'LOW',
+    hazardName: 'SANDSTORM GUSTS',
+    poiLabel: 'ANCIENT MONOLITH',
     particles: 'DUST',
     gravity: 0.92,
   },
@@ -133,11 +163,13 @@ export const BIOMES = {
     groundDeep: '#212b12',
     crystal: '#d7ff5e',
     hazard: 'HIGH',
+    hazardName: 'ACID MIRE VENTS',
+    poiLabel: 'SURVEY BEACON',
     particles: 'SPORES',
     gravity: 1.0,
   },
   GAS_GIANT: {
-    label: 'Ringed Gas Giant',
+    label: 'Ringed Gas Giant (Orbital Scan Only)',
     landable: false,
     skimmable: true,
     palette: ['#3d2b56', '#754e8c', '#c9886b', '#f2d3a2'],
@@ -145,7 +177,7 @@ export const BIOMES = {
     hazard: 'STORM',
   },
   STORM_GIANT: {
-    label: 'Azure Storm Giant',
+    label: 'Azure Storm Giant (Orbital Scan Only)',
     landable: false,
     skimmable: true,
     palette: ['#0f2d59', '#1e5b8f', '#3da1cc', '#a6edff'],
@@ -187,7 +219,7 @@ const PLANET_PREFIXES = ['Veridia', 'Kaelis', 'Orin', 'Thalassa', 'Veyra', 'Solv
 const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
 const DERELICT_NAMES = ['SS-09 Vespera', 'ISV Halcyon', 'Survey Ark Dawn', 'Beacon Relay-44', 'Mining Barge Kronos', 'Probe Carrier Icarus', 'Outpost Mnemosyne', 'Dreadnought Echo', 'Lab Vessel Sirona'];
 
-const LANDABLE_KEYS = ['TERRESTRIAL', 'BIOLUME', 'CRYSTALLINE', 'VOLCANIC', 'FROZEN', 'DESERT', 'TOXIC'];
+const LANDABLE_KEYS = ['TERRESTRIAL', 'BIOLUME', 'CRYSTALLINE', 'VOLCANIC', 'FROZEN', 'STORM_WRECK', 'DESERT', 'TOXIC'];
 
 function buildHyperlaneGraph(systems) {
   // Connect via MST first so all 18 systems are 100% reachable, then add strategic cross-links.
@@ -272,6 +304,26 @@ function createBody(rng, id, name, kind, biomeKey, orbitRadius, angle, radius, e
   const hasRings = extra.hasRings !== undefined
     ? extra.hasRings
     : (biomeKey === 'GAS_GIANT' || biomeKey === 'STORM_GIANT' ? rng() < 0.85 : kind === 'PLANET' && rng() < 0.24);
+  const moons = [];
+  if (kind === 'PLANET' || kind === 'GAS_GIANT') {
+    const moonCount = extra.moonCount !== undefined
+      ? extra.moonCount
+      : (kind === 'GAS_GIANT' ? randInt(rng, 2, 3) : (radius >= 38 && rng() < 0.72 ? 1 : (rng() < 0.35 ? 1 : 0)));
+    const moonTints = ['#b8c4d4', '#cbb9a6', '#a4c0cf', '#c4b8d6', '#9aa6b5'];
+    for (let m = 0; m < moonCount; m++) {
+      const mOrbit = radius * (hasRings ? 2.18 : 1.58) + m * (radius * 0.56 + 14) + randRange(rng, 4, 14);
+      moons.push({
+        id: `${id}_m${m}`,
+        orbitRadius: mOrbit,
+        angle: randRange(rng, 0, Math.PI * 2),
+        orbitSpeed: randRange(rng, 0.22, 0.48) * (m % 2 === 0 ? 1 : -1) / Math.sqrt(mOrbit / 65),
+        radius: clamp(radius * randRange(rng, 0.14, 0.22), 5.2, 11.5),
+        tint: pick(rng, moonTints),
+        seed: Math.floor(rng() * 1e9),
+        inclination: randRange(rng, -0.25, 0.25),
+      });
+    }
+  }
   return {
     id,
     name,
@@ -284,11 +336,13 @@ function createBody(rng, id, name, kind, biomeKey, orbitRadius, angle, radius, e
     x: Math.cos(angle) * orbitRadius,
     y: Math.sin(angle) * orbitRadius,
     radius,
+    elevation: extra.elevation !== undefined ? extra.elevation : randRange(rng, -55, 55),
     landable: extra.landable !== undefined ? extra.landable : Boolean(biome && biome.landable),
     skimmable: Boolean(biome && biome.skimmable),
     hasRings,
     ringTilt: extra.ringTilt ?? randRange(rng, -0.42, 0.42),
     ringColor: extra.ringColor || (biome ? biome.atmo : '#38e8ff'),
+    moons,
     seed: Math.floor(rng() * 1e9),
     scanned: false,
     scanProgress: 0,
@@ -305,28 +359,77 @@ function createBody(rng, id, name, kind, biomeKey, orbitRadius, angle, radius, e
   };
 }
 
+function createComets(rng, sysIdx) {
+  const count = sysIdx === 0 ? 2 : randInt(rng, 1, 2);
+  const comets = [];
+  for (let i = 0; i < count; i++) {
+    const semiMajor = sysIdx === 0 && i === 0 ? 520 : randRange(rng, 620, 1280);
+    const ecc = sysIdx === 0 && i === 0 ? 0.42 : randRange(rng, 0.36, 0.58);
+    const semiMinor = semiMajor * Math.sqrt(1 - ecc * ecc);
+    const periAngle = sysIdx === 0 && i === 0 ? -0.35 : randRange(rng, 0, Math.PI * 2);
+    const angle = sysIdx === 0 && i === 0 ? -0.82 : randRange(rng, 0, Math.PI * 2);
+    const speed = randRange(rng, 0.045, 0.085) * (i % 2 === 0 ? 1 : -1);
+    const lx = Math.cos(angle) * semiMajor - semiMajor * ecc * 0.55;
+    const ly = Math.sin(angle) * semiMinor;
+    const cp = Math.cos(periAngle);
+    const sp = Math.sin(periAngle);
+    const x = lx * cp - ly * sp;
+    const y = lx * sp + ly * cp;
+    comets.push({
+      id: `comet_${sysIdx}_${i}`,
+      semiMajor,
+      semiMinor,
+      ecc,
+      periAngle,
+      angle,
+      speed,
+      x,
+      y,
+      vx: -Math.sin(angle) * semiMajor * speed,
+      vy: Math.cos(angle) * semiMinor * speed,
+      elevation: randRange(rng, -75, 75),
+      tailScale: randRange(rng, 0.9, 1.35),
+      color: i === 0 ? '#7ef4ff' : '#a9d8ff',
+    });
+  }
+  return comets;
+}
+
 function generateSystemBodies(sysIdx, template, seed) {
   const rng = mulberry32(seed ^ hashString(template.name));
   const sector = SECTORS[template.sector];
   const bodies = [];
   let asteroids = [];
   const sentinels = [];
+  const comets = createComets(rng, sysIdx);
 
   // Hand-curated opening system (Helios Verge) so the first screen immediately showcases lush worlds, rings, belt, derelict & Relay Alpha!
   if (sysIdx === 0) {
-    bodies.push(createBody(rng, 's0_p1', 'Veridia Prime', 'PLANET', 'TERRESTRIAL', 420, -0.58, 46, {
+    bodies.push(createBody(rng, 's0_p1', 'Veridia Prime', 'PLANET', 'TERRESTRIAL', 420, -0.58, 48, {
       hasRings: true,
       ringTilt: -0.26,
       ringColor: '#66f0ff',
+      moonCount: 1,
+      elevation: 18,
       richness: 'ABUNDANT',
       scanValue: 110,
       lore: 'Emerald archipelagos and shallow turquoise seas. Surface lidar detects luminous crystal spires and an ancient monolithic ruin.',
     }));
-    bodies.push(createBody(rng, 's0_p2', 'Kaelis Shard', 'PLANET', 'CRYSTALLINE', 650, 0.42, 34, {
+    bodies.push(createBody(rng, 's0_volc', 'Pyros Forge', 'PLANET', 'VOLCANIC', 270, 1.18, 32, {
       hasRings: false,
+      moonCount: 1,
+      elevation: -24,
+      richness: 'RICH',
+      scanValue: 130,
+      lore: 'Tidally superheated basalt world laced with erupting magma vents and an ancient geothermal siphon.',
+    }));
+    bodies.push(createBody(rng, 's0_p2', 'Kaelis Shard', 'PLANET', 'CRYSTALLINE', 650, 0.42, 35, {
+      hasRings: false,
+      moonCount: 1,
+      elevation: 36,
       richness: 'EXOTIC',
       scanValue: 135,
-      lore: 'A fractured quartz moon humming with harmonic resonance. High density of xenocrystals across its ridges.',
+      lore: 'A fractured quartz moon humming with harmonic resonance. High density of xenocrystals, harmonic monoliths, and energy nodes.',
     }));
     bodies.push(createBody(rng, 's0_derelict', 'SS-09 Vespera', 'DERELICT', null, 530, -2.15, 22, {
       biomeLabel: 'Derelict Survey Vessel',
@@ -339,20 +442,31 @@ function generateSystemBodies(sysIdx, template, seed) {
       hasRings: true,
       ringTilt: 0.24,
       ringColor: '#f5cb98',
+      moonCount: 2,
+      elevation: -16,
       richness: 'RICH',
       scanValue: 120,
-      lore: 'Golden-violet banded gas giant. Upper cloud layers can be skimmed for free Deuterium fuel.',
+      lore: 'Golden-violet banded gas giant (Orbital Scan Only). Upper cloud layers can be skimmed for Deuterium fuel once scanned.',
+    }));
+    bodies.push(createBody(rng, 's0_cryo', 'Solvik Cryo', 'PLANET', 'FROZEN', 1055, -2.62, 34, {
+      hasRings: false,
+      moonCount: 1,
+      elevation: 22,
+      richness: 'RICH',
+      scanValue: 140,
+      lore: 'Glacial ice-drift world streaked with polar auroras, high-pressure cryo-geysers, and a buried Cryo Core vault.',
     }));
     bodies.push(createBody(rng, 's0_relay', 'Harmonic Relay Alpha', 'RELAY', null, 790, -1.08, 28, {
       biomeLabel: 'Ancient Harmonic Relay',
       landable: false,
       relayIndex: 0,
       encounterId: 'relay_0',
+      elevation: 28,
       scanValue: 180,
       lore: 'A towering geometric ring forged by a vanished civilization. Decoding all 5 Relays unlocks the Silent Reach Gate.',
     }));
     asteroids = createAsteroidCluster(rng, 0, 560, 0.92, 18, 0);
-    return { bodies, asteroids, sentinels };
+    return { bodies, asteroids, sentinels, comets, beltOrbit: 560 };
   }
 
   const planetCount = randInt(rng, 3, 4);
@@ -370,13 +484,22 @@ function generateSystemBodies(sysIdx, template, seed) {
     orbit += randRange(rng, 195, 255);
     const angle = randRange(rng, 0, Math.PI * 2);
     const isGas = i === planetCount - 1 && rng() < 0.72;
-    const biomeKey = isGas
-      ? (rng() < 0.5 ? 'GAS_GIANT' : 'STORM_GIANT')
-      : pick(rng, LANDABLE_KEYS);
+    let biomeKey;
+    if (sysIdx === 1 && i === 0) {
+      biomeKey = 'STORM_WRECK';
+    } else if (sysIdx === 1 && i === 1) {
+      biomeKey = 'FROZEN';
+    } else {
+      biomeKey = isGas
+        ? (rng() < 0.5 ? 'GAS_GIANT' : 'STORM_GIANT')
+        : pick(rng, LANDABLE_KEYS);
+    }
     const radius = isGas ? randRange(rng, 56, 72) : randRange(rng, 30, 48);
     bodies.push(createBody(rng, `s${sysIdx}_p${i}`, pickName(i), isGas ? 'GAS_GIANT' : 'PLANET', biomeKey, orbit, angle, radius, {
       scanValue: randInt(rng, 85, 165) + sector.danger * 25,
-      lore: `Procedural ${BIOMES[biomeKey].label.toLowerCase()} orbiting ${template.name}. Rich strata and potential surface relics detected.`,
+      lore: isGas
+        ? `Massive ${BIOMES[biomeKey].label.toLowerCase()} orbiting ${template.name}. Non-landable; scan from orbit and skim Deuterium.`
+        : `Procedural ${BIOMES[biomeKey].label.toLowerCase()} orbiting ${template.name}. Hazards: ${BIOMES[biomeKey].hazardName}.`,
     }));
   }
 
@@ -444,7 +567,7 @@ function generateSystemBodies(sysIdx, template, seed) {
     }
   }
 
-  return { bodies, asteroids, sentinels };
+  return { bodies, asteroids, sentinels, comets, beltOrbit };
 }
 
 export function generateGalaxy(seed = 42077) {
@@ -453,7 +576,7 @@ export function generateGalaxy(seed = 42077) {
     const jitterX = idx === 0 || idx === 17 ? 0 : randRange(rng, -0.022, 0.022);
     const jitterY = idx === 0 || idx === 17 ? 0 : randRange(rng, -0.025, 0.025);
     const starInfo = STAR_CLASSES[tpl.star];
-    const { bodies, asteroids, sentinels } = generateSystemBodies(idx, tpl, seed + idx * 7919);
+    const { bodies, asteroids, sentinels, comets, beltOrbit } = generateSystemBodies(idx, tpl, seed + idx * 7919);
 
     return {
       id: idx,
@@ -475,6 +598,8 @@ export function generateGalaxy(seed = 42077) {
       bodies,
       asteroids,
       sentinels,
+      comets,
+      beltOrbit,
       seed: seed + idx * 1337,
     };
   });

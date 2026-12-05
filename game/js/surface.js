@@ -1,4 +1,5 @@
 // Full 2D Side-Scrolling Planetary Surface Rover Mode (PATHFINDER-2) for ASTRALIS: THE SILENT REACH.
+// Overhauled with distinct biome terrain profiles, sky phenomena, physics, hazards, and interactive POIs.
 
 import { mulberry32, Noise2D, clamp, lerp, dist, hexToRgb, rgbToCss } from './rng.js';
 import { BIOMES } from './galaxy.js';
@@ -9,7 +10,8 @@ export class SurfaceExplorer {
     this.game = game;
     this.body = body;
     this.system = system;
-    this.biome = BIOMES[body.biomeKey] || BIOMES.TERRESTRIAL;
+    this.biomeKey = body.biomeKey || 'TERRESTRIAL';
+    this.biome = BIOMES[this.biomeKey] || BIOMES.TERRESTRIAL;
     this.worldWidth = 4200;
     this.noise = new Noise2D(body.seed ^ 0x9931);
     this.rng = mulberry32(body.seed ^ 0x4129);
@@ -29,6 +31,7 @@ export class SurfaceExplorer {
       energy: stats.roverMaxEnergy,
       maxEnergy: stats.roverMaxEnergy,
       suspBounce: 0,
+      drifting: false,
     };
 
     this.camera = {
@@ -37,15 +40,22 @@ export class SurfaceExplorer {
     };
 
     this.features = this._generateFeatures();
-    this.vents = this._generateVents();
+    this.hazards = this._generateHazards();
+    this.vents = this.hazards;
     this.skyStars = this._generateSkyStars();
     this.atmoParticles = this._generateAtmoParticles();
+    this.backdropProps = this._generateBackdropProps();
     this.shards = [];
     this.particles = [];
     this.floatTexts = [];
     this.drillActive = false;
     this.drillTarget = null;
     this.nearbyInteract = null;
+    this.activeHazardBanner = null;
+    this.hazardWarnTimer = 0;
+    this.lightningFlash = 0;
+    this.lightningBolt = null;
+    this.stormTimer = 1.6;
     this.time = 0;
 
     // Mark planet surface visited and log discovery
@@ -56,20 +66,46 @@ export class SurfaceExplorer {
         category: 'WORLDS',
         title: `Surface Survey: ${body.name}`,
         system: system.name,
-        text: `Deployed Pathfinder-2 rover onto ${body.name} (${this.biome.label}). Atmospheric composition: ${this.biome.hazard} hazard rating, gravity ${this.biome.gravity.toFixed(2)}G.`,
+        text: `Deployed Pathfinder-2 rover onto ${body.name} (${this.biome.label}). Gravity: ${this.biome.gravity.toFixed(2)}G. Primary hazards: ${this.biome.hazardName || this.biome.hazard}.`,
       });
     }
   }
 
   getTerrainY(wx) {
     const x = clamp(wx, 0, this.worldWidth);
-    // Flatten gently around the Lander Pad so ASTRALIS-IV sits level
     const padDist = Math.abs(x - this.landerX);
     const padFlat = clamp((padDist - 120) / 140, 0, 1);
 
-    const h1 = this.noise.fbm(x * 0.0014, 0.5, 4) * 210;
-    const h2 = Math.sin(x * 0.0045 + this.body.seed) * 28;
-    const raw = 385 + (h1 - 105) + h2;
+    let raw;
+    if (this.biomeKey === 'FROZEN') {
+      // Smooth glassy glacial shelves interrupted by crisp ice ridges
+      const shelf = Math.sin(x * 0.0024 + this.body.seed) * 48;
+      const ridge = Math.abs(this.noise.fbm(x * 0.0018, 0.4, 4) - 0.5) * 185;
+      raw = 395 + shelf - ridge * 0.65;
+    } else if (this.biomeKey === 'VOLCANIC') {
+      // Jagged basalt crags and deep molten valleys
+      const n = this.noise.fbm(x * 0.0022, 0.7, 4);
+      const sharp = Math.abs(n * 2 - 1);
+      raw = 370 + (sharp * 155 - 70) + Math.sin(x * 0.007 + this.body.seed) * 26;
+    } else if (this.biomeKey === 'CRYSTALLINE') {
+      // Stepped geometric faceted crystal plateaus
+      const base = this.noise.fbm(x * 0.0015, 0.3, 3) * 200;
+      const stepped = Math.round(base / 28) * 28;
+      raw = 385 + lerp(base, stepped, 0.62) - 96 + Math.sin(x * 0.0055) * 14;
+    } else if (this.biomeKey === 'STORM_WRECK') {
+      // Cratered badlands and fractured ridge slopes
+      const n = this.noise.fbm(x * 0.0019, 1.1, 4) * 220;
+      const crater = Math.cos(x * 0.0038 + this.body.seed) * 34;
+      raw = 388 + (n - 110) + crater;
+    } else if (this.biomeKey === 'DESERT') {
+      // Sweeping rolling sand dunes
+      raw = 395 + Math.sin(x * 0.0028 + this.body.seed) * 58 + Math.cos(x * 0.0062) * 24 + (this.noise.fbm(x * 0.001, 0.5, 3) - 0.5) * 90;
+    } else {
+      // Terrestrial, Biolume, Toxic lush rolling terrain
+      const h1 = this.noise.fbm(x * 0.0014, 0.5, 4) * 210;
+      const h2 = Math.sin(x * 0.0045 + this.body.seed) * 28;
+      raw = 385 + (h1 - 105) + h2;
+    }
     return lerp(430, raw, padFlat);
   }
 
@@ -81,7 +117,8 @@ export class SurfaceExplorer {
 
   _generateSkyStars() {
     const stars = [];
-    for (let i = 0; i < 95; i++) {
+    const count = this.biomeKey === 'STORM_WRECK' ? 40 : 95;
+    for (let i = 0; i < count; i++) {
       stars.push({
         x: this.rng(),
         y: this.rng() * 0.52,
@@ -94,17 +131,45 @@ export class SurfaceExplorer {
 
   _generateAtmoParticles() {
     const pts = [];
-    for (let i = 0; i < 65; i++) {
+    const count = this.biomeKey === 'STORM_WRECK' ? 90 : this.biomeKey === 'FROZEN' ? 85 : 65;
+    for (let i = 0; i < count; i++) {
+      let vx = -12 - this.rng() * 24;
+      let vy = this.biome.particles === 'ASH' || this.biome.particles === 'SPORES' ? -8 - this.rng() * 18 : 16 + this.rng() * 24;
+      if (this.biomeKey === 'STORM_WRECK') {
+        vx = -150 - this.rng() * 110;
+        vy = 220 + this.rng() * 140;
+      } else if (this.biomeKey === 'FROZEN') {
+        vx = -48 - this.rng() * 55;
+        vy = 26 + this.rng() * 34;
+      } else if (this.biomeKey === 'VOLCANIC') {
+        vx = -22 + this.rng() * 44;
+        vy = -26 - this.rng() * 36;
+      }
       pts.push({
         x: this.rng() * 1600,
         y: this.rng() * 800,
-        vx: -12 - this.rng() * 24,
-        vy: this.biome.particles === 'ASH' || this.biome.particles === 'SPORES' ? -8 - this.rng() * 16 : 16 + this.rng() * 24,
-        size: 1.5 + this.rng() * 2.6,
+        vx,
+        vy,
+        size: this.biomeKey === 'STORM_WRECK' ? 1.4 + this.rng() * 1.2 : 1.5 + this.rng() * 2.6,
         phase: this.rng() * Math.PI * 2,
       });
     }
     return pts;
+  }
+
+  _generateBackdropProps() {
+    // Biome-specific parallax world silhouettes (levitating crystals, cruiser wreck ribs, volcanic calderas, giant biolume arches)
+    const props = [];
+    for (let i = 0; i < 10; i++) {
+      props.push({
+        x: 180 + i * 420 + this.rng() * 180,
+        yFrac: 0.24 + this.rng() * 0.24,
+        scale: 0.7 + this.rng() * 0.85,
+        phase: this.rng() * Math.PI * 2,
+        tilt: (this.rng() - 0.5) * 0.5,
+      });
+    }
+    return props;
   }
 
   _generateFeatures() {
@@ -112,8 +177,8 @@ export class SurfaceExplorer {
     const mined = new Set(this.body.surfaceMinedIds || []);
     const scanned = new Set(this.body.surfaceScannedIds || []);
 
-    // Place a scenic crystal cluster right near the landing zone so the player has immediate action & gorgeous screenshots!
-    const nearX = this.landerX + 285;
+    // Scenic crystal cluster near the landing zone for immediate action
+    const nearX = this.landerX + 270;
     feats.push({
       id: `${this.body.id}_f_near`,
       kind: 'CRYSTAL',
@@ -123,12 +188,12 @@ export class SurfaceExplorer {
       maxHp: 45,
       resourceType: 'crystals',
       yieldAmt: 4,
-      scale: 1.15,
+      scale: 1.18,
       depleted: mined.has(`${this.body.id}_f_near`),
     });
 
-    // Place a bio-flora / specimen nearby
-    const bioX = this.landerX + 460;
+    // Nearby biome specimen
+    const bioX = this.landerX + 430;
     feats.push({
       id: `${this.body.id}_f_bio0`,
       kind: 'BIO',
@@ -138,13 +203,88 @@ export class SurfaceExplorer {
       depleted: false,
     });
 
-    // Populate across the 4200px world
+    // Signature Primary Biome POI positioned within easy reach east of the Lander!
+    const poi1X = this.landerX + 790 + Math.floor(this.rng() * 160);
+    if (this.biomeKey === 'FROZEN') {
+      feats.push({
+        id: `${this.body.id}_cryo_core`,
+        kind: 'CRYO_CORE',
+        label: 'SUB-GLACIAL CRYO CORE',
+        prompt: 'TAP CRYO CORE [E]',
+        accent: '#6ef0ff',
+        interactive: true,
+        x: poi1X,
+        y: this.getTerrainY(poi1X),
+        encounterId: 'surface_cryo_core',
+        resolved: scanned.has(`${this.body.id}_cryo_core`),
+        depleted: false,
+      });
+    } else if (this.biomeKey === 'VOLCANIC') {
+      feats.push({
+        id: `${this.body.id}_thermal_tap`,
+        kind: 'THERMAL_TAP',
+        label: 'GEOTHERMAL MAGMA TAP',
+        prompt: 'SIPHON THERMAL TAP [E]',
+        accent: '#ff7b47',
+        interactive: true,
+        x: poi1X,
+        y: this.getTerrainY(poi1X),
+        encounterId: 'surface_thermal_tap',
+        resolved: scanned.has(`${this.body.id}_thermal_tap`),
+        depleted: false,
+      });
+    } else if (this.biomeKey === 'CRYSTALLINE') {
+      feats.push({
+        id: `${this.body.id}_energy_node`,
+        kind: 'ENERGY_NODE',
+        label: 'HARMONIC ENERGY NODE',
+        prompt: 'ATTUNE ENERGY NODE [E]',
+        accent: '#c896ff',
+        interactive: true,
+        x: poi1X,
+        y: this.getTerrainY(poi1X),
+        encounterId: 'surface_energy_node',
+        resolved: scanned.has(`${this.body.id}_energy_node`),
+        depleted: false,
+      });
+    } else if (this.biomeKey === 'STORM_WRECK') {
+      feats.push({
+        id: `${this.body.id}_salvage_wreck`,
+        kind: 'SALVAGE_BEACON',
+        label: 'CRUISER SALVAGE BEACON',
+        prompt: 'SALVAGE CRUISER WRECK [E]',
+        accent: '#56c2ff',
+        interactive: true,
+        x: poi1X,
+        y: this.getTerrainY(poi1X),
+        encounterId: 'surface_salvage_wreck',
+        resolved: scanned.has(`${this.body.id}_salvage_wreck`),
+        depleted: false,
+      });
+    } else {
+      feats.push({
+        id: `${this.body.id}_beacon`,
+        kind: 'BEACON',
+        label: 'CRASHED SURVEY PROBE',
+        prompt: 'SALVAGE PROBE [E]',
+        accent: '#ffb347',
+        interactive: true,
+        x: poi1X + 180,
+        y: this.getTerrainY(poi1X + 180),
+        encounterId: 'surface_beacon',
+        resolved: scanned.has(`${this.body.id}_beacon`),
+        depleted: false,
+      });
+    }
+
+    // Populate mineral deposits and specimens across the 4200px world
     for (let i = 0; i < 22; i++) {
       const x = 180 + (i / 22) * (this.worldWidth - 380) + (this.rng() - 0.5) * 90;
-      if (Math.abs(x - this.landerX) < 190 || Math.abs(x - nearX) < 95) continue;
+      if (Math.abs(x - this.landerX) < 190 || Math.abs(x - nearX) < 95 || Math.abs(x - poi1X) < 130) continue;
       const roll = this.rng();
       const id = `${this.body.id}_f_${i}`;
-      if (roll < 0.42) {
+      const crystalChance = this.biomeKey === 'CRYSTALLINE' ? 0.62 : 0.42;
+      if (roll < crystalChance) {
         feats.push({
           id,
           kind: 'CRYSTAL',
@@ -152,7 +292,7 @@ export class SurfaceExplorer {
           y: this.getTerrainY(x),
           hp: 48,
           maxHp: 48,
-          resourceType: this.rng() < 0.25 ? 'isotopes' : 'crystals',
+          resourceType: this.rng() < (this.biomeKey === 'CRYSTALLINE' || this.biomeKey === 'VOLCANIC' ? 0.34 : 0.24) ? 'isotopes' : 'crystals',
           yieldAmt: this.rng() < 0.25 ? 1 : 3 + Math.floor(this.rng() * 3),
           scale: 0.85 + this.rng() * 0.55,
           depleted: mined.has(id),
@@ -167,7 +307,7 @@ export class SurfaceExplorer {
           maxHp: 40,
           resourceType: 'ore',
           yieldAmt: 5 + Math.floor(this.rng() * 5),
-          scale: 0.85 + this.rng() * 0.5,
+          scale: 0.85 + this.rng() * 0.55,
           depleted: mined.has(id),
         });
       } else {
@@ -182,43 +322,78 @@ export class SurfaceExplorer {
       }
     }
 
-    // Place a Crashed Probe Beacon & an Ancient Monolith Ruin
-    const beaconX = 1680 + Math.floor(this.rng() * 420);
-    feats.push({
-      id: `${this.body.id}_beacon`,
-      kind: 'BEACON',
-      x: beaconX,
-      y: this.getTerrainY(beaconX),
-      encounterId: 'surface_beacon',
-      resolved: scanned.has(`${this.body.id}_beacon`),
-      depleted: false,
-    });
-
-    const monoX = 2850 + Math.floor(this.rng() * 720);
-    feats.push({
-      id: `${this.body.id}_monolith`,
-      kind: 'MONOLITH',
-      x: monoX,
-      y: this.getTerrainY(monoX),
-      encounterId: 'surface_monolith',
-      resolved: scanned.has(`${this.body.id}_monolith`),
-      depleted: false,
-    });
+    // Secondary distant major POI (Harmonic Monolith or second Salvage Beacon)
+    const monoX = 2780 + Math.floor(this.rng() * 680);
+    if (this.biomeKey === 'STORM_WRECK') {
+      feats.push({
+        id: `${this.body.id}_beacon2`,
+        kind: 'BEACON',
+        label: 'DOWNED PATHFINDER PROBE',
+        prompt: 'SALVAGE PROBE [E]',
+        accent: '#ffb347',
+        interactive: true,
+        x: monoX,
+        y: this.getTerrainY(monoX),
+        encounterId: 'surface_beacon',
+        resolved: scanned.has(`${this.body.id}_beacon2`),
+        depleted: false,
+      });
+    } else {
+      feats.push({
+        id: `${this.body.id}_monolith`,
+        kind: 'MONOLITH',
+        label: this.biomeKey === 'CRYSTALLINE' ? 'HARMONIC MONOLITH' : 'ANCIENT MONOLITH',
+        prompt: 'DECODE MONOLITH [E]',
+        accent: '#c485ff',
+        interactive: true,
+        x: monoX,
+        y: this.getTerrainY(monoX),
+        encounterId: 'surface_monolith',
+        resolved: scanned.has(`${this.body.id}_monolith`),
+        depleted: false,
+      });
+    }
 
     return feats;
   }
 
-  _generateVents() {
-    const vents = [];
-    for (let i = 0; i < 4; i++) {
-      const x = 1120 + i * 740 + this.rng() * 220;
-      vents.push({
+  _generateHazards() {
+    const list = [];
+    // Place first signature biome hazard close enough to experience right away (~landerX + 540), plus 4 more across world
+    const xs = [this.landerX + 540, 1650, 2240, 2980, 3560];
+    for (let i = 0; i < xs.length; i++) {
+      const x = clamp(xs[i] + (i === 0 ? 0 : (this.rng() - 0.5) * 180), 850, this.worldWidth - 260);
+      const y = this.getTerrainY(x);
+      let kind = 'SPORE_VENT';
+      let width = 34;
+      if (this.biomeKey === 'FROZEN') {
+        kind = 'CRYO_GEYSER';
+        width = 36;
+      } else if (this.biomeKey === 'VOLCANIC') {
+        kind = i % 2 === 0 ? 'MAGMA_VENT' : 'LAVA_POOL';
+        width = kind === 'LAVA_POOL' ? 76 : 38;
+      } else if (this.biomeKey === 'CRYSTALLINE') {
+        kind = 'HARMONIC_SURGE';
+        width = 58;
+      } else if (this.biomeKey === 'STORM_WRECK') {
+        kind = 'EM_STORM';
+        width = 88;
+      } else if (this.biomeKey === 'TOXIC') {
+        kind = 'ACID_POOL';
+        width = 72;
+      } else if (this.biomeKey === 'DESERT') {
+        kind = 'DUST_DEVIL';
+        width = 64;
+      }
+      list.push({
+        kind,
         x,
-        y: this.getTerrainY(x),
-        phase: this.rng() * Math.PI * 2,
+        y,
+        width,
+        phase: i === 0 ? 0.9 : this.rng() * Math.PI * 2,
       });
     }
-    return vents;
+    return list;
   }
 
   addFloatText(x, y, text, color = '#3ef5a3') {
@@ -235,19 +410,43 @@ export class SurfaceExplorer {
     const stats = getComputedStats(this.game.state.upgrades);
     this.rover.maxEnergy = stats.roverMaxEnergy;
     const r = this.rover;
+    this.activeHazardBanner = null;
+    this.hazardWarnTimer = Math.max(0, this.hazardWarnTimer - dt);
 
-    // 1. Driving physics
+    // 1. Driving physics (with authentic Cryo Ice-Drift traction!)
     let move = 0;
     if (keys.has('KeyA') || keys.has('ArrowLeft')) move -= 1;
     if (keys.has('KeyD') || keys.has('ArrowRight')) move += 1;
 
+    const isIce = this.biomeKey === 'FROZEN' && r.grounded;
     const powerFactor = r.energy > 0 ? 1 : 0.42;
     if (move !== 0) {
       r.facing = move;
-      r.vx = lerp(r.vx, move * stats.roverSpeed * powerFactor, Math.min(1, dt * 6.5));
+      const accelRate = isIce ? 2.15 : 6.8;
+      const targetSpeed = move * stats.roverSpeed * (isIce ? 1.14 : 1) * powerFactor;
+      r.vx = lerp(r.vx, targetSpeed, Math.min(1, dt * accelRate));
       if (r.energy > 0) r.energy = Math.max(0, r.energy - 1.35 * dt);
     } else {
-      r.vx *= Math.pow(0.08, dt);
+      // Ice worlds preserve momentum for crisp ice drift!
+      const drag = isIce ? 0.48 : 0.08;
+      r.vx *= Math.pow(drag, dt);
+    }
+
+    r.drifting = isIce && ((move !== 0 && Math.sign(move) !== Math.sign(r.vx) && Math.abs(r.vx) > 45) || (move === 0 && Math.abs(r.vx) > 65));
+    if (r.drifting) {
+      this.activeHazardBanner = { text: 'CRYO ICE DRIFT — LOW SURFACE TRACTION', color: '#6ef0ff' };
+      if (Math.random() < 0.65) {
+        this.particles.push({
+          x: r.x - Math.sign(r.vx) * 18,
+          y: r.y + 12,
+          vx: -r.vx * 0.25 + (Math.random() - 0.5) * 35,
+          vy: -25 - Math.random() * 40,
+          color: '#d9f7ff',
+          size: 2.8,
+          life: 0.38,
+          maxLife: 0.38,
+        });
+      }
     }
 
     // Jump-jets (W / ArrowUp)
@@ -255,11 +454,11 @@ export class SurfaceExplorer {
     r.jetting = false;
     if (jumpHeld && r.energy > 1) {
       if (r.grounded) {
-        r.vy = -stats.roverJump * 0.72;
+        r.vy = -stats.roverJump * 0.74;
         r.grounded = false;
         this.game.audio.playRoverJump();
       } else {
-        r.vy -= 590 * dt;
+        r.vy -= 600 * dt;
       }
       r.jetting = true;
       r.energy = Math.max(0, r.energy - 6.5 * dt);
@@ -305,26 +504,20 @@ export class SurfaceExplorer {
     }
     r.suspBounce = lerp(r.suspBounce, 0, Math.min(1, dt * 9));
 
-    // Geothermal vents updraft
-    for (const v of this.vents) {
-      const erupt = Math.sin(this.time * 1.4 + v.phase) > 0.52;
-      if (erupt && Math.random() < 0.45) {
-        this.particles.push({
-          x: v.x + (Math.random() - 0.5) * 14,
-          y: v.y - 4,
-          vx: (Math.random() - 0.5) * 18,
-          vy: -130 - Math.random() * 90,
-          color: this.biome.atmo,
-          size: 4.5,
-          life: 0.65,
-          maxLife: 0.65,
-        });
-      }
-      if (erupt && Math.abs(r.x - v.x) < 28 && r.y > v.y - 115) {
-        r.vy -= 420 * dt;
-        r.grounded = false;
+    // Storm-world periodic sky lightning
+    if (this.biomeKey === 'STORM_WRECK') {
+      this.lightningFlash = Math.max(0, this.lightningFlash - dt * 2.8);
+      this.stormTimer -= dt;
+      if (this.stormTimer <= 0) {
+        this.stormTimer = 2.6 + Math.random() * 3.2;
+        this.lightningFlash = 0.72;
+        const bx = 0.18 + Math.random() * 0.64;
+        this.lightningBolt = { xFrac: bx, seed: Math.random() * 100 };
       }
     }
+
+    // 1b. Distinct Biome Hazards
+    this._updateBiomeHazards(dt, stats);
 
     // Recharge when near the ASTRALIS-IV Lander Shuttle
     if (Math.abs(r.x - this.landerX) < 120 && r.energy < r.maxEnergy) {
@@ -338,8 +531,7 @@ export class SurfaceExplorer {
 
     if (drillHeld && r.energy > 0.5) {
       let best = null;
-      let bestD = 185 + (this.game.state.upgrades.laser - 1) * 28;
-      // Prefer feature near mouse cursor if mouse is held, else nearest in front
+      const bestD = 185 + (this.game.state.upgrades.laser - 1) * 28;
       const camLeft = this.camera.x - canvasW * 0.5;
       const camTop = this.camera.y - canvasH * 0.5;
       const mwx = camLeft + mouse.x;
@@ -424,8 +616,8 @@ export class SurfaceExplorer {
           text: `Resonant surface organisms adapted to ${this.biome.label.toLowerCase()} conditions. Sampled by Pathfinder-2 rover.`,
         });
       }
-      if ((f.kind === 'MONOLITH' || f.kind === 'BEACON') && !f.resolved && d < 95) {
-        this.nearbyInteract = { kind: f.kind, feature: f, label: f.kind === 'MONOLITH' ? 'DECODE MONOLITH [E]' : 'SALVAGE PROBE [E]' };
+      if (f.interactive && !f.resolved && d < 105) {
+        this.nearbyInteract = { kind: f.kind, feature: f, label: f.prompt || 'INTERACT [E]' };
       }
     }
 
@@ -481,6 +673,7 @@ export class SurfaceExplorer {
       ap.x += ap.vx * dt;
       ap.y += ap.vy * dt;
       if (ap.x < 0) ap.x += 1600;
+      if (ap.x > 1600) ap.x -= 1600;
       if (ap.y < 0) ap.y += 800;
       if (ap.y > 800) ap.y -= 800;
     }
@@ -488,6 +681,155 @@ export class SurfaceExplorer {
     // 7. Smooth camera
     this.camera.x = lerp(this.camera.x, clamp(r.x + r.facing * 85, canvasW * 0.45, this.worldWidth - canvasW * 0.45), Math.min(1, dt * 4.5));
     this.camera.y = lerp(this.camera.y, r.y - 68, Math.min(1, dt * 4.5));
+  }
+
+  _updateBiomeHazards(dt, stats) {
+    const r = this.rover;
+    for (const h of this.hazards) {
+      const cycle = Math.sin(this.time * 1.45 + h.phase);
+      const active = cycle > 0.35;
+      const inHoriz = Math.abs(r.x - h.x) < h.width * 0.5 + 16;
+
+      if (h.kind === 'CRYO_GEYSER') {
+        if (active && Math.random() < 0.7) {
+          this.particles.push({
+            x: h.x + (Math.random() - 0.5) * 18,
+            y: h.y - 4,
+            vx: (Math.random() - 0.5) * 26,
+            vy: -175 - Math.random() * 110,
+            color: Math.random() < 0.5 ? '#ffffff' : '#6ef0ff',
+            size: 4.8,
+            life: 0.72,
+            maxLife: 0.72,
+          });
+        }
+        if (active && inHoriz && r.y > h.y - 160) {
+          r.vy -= 520 * dt;
+          r.grounded = false;
+          r.energy = Math.max(0, r.energy - 10 * stats.hazardMitigation * dt);
+          this.activeHazardBanner = { text: 'CRYO-GEYSER ERUPTION · BATTERY CHILL', color: '#6ef0ff' };
+          if (this.hazardWarnTimer <= 0) {
+            this.hazardWarnTimer = 1.4;
+            this.addFloatText(r.x, r.y - 42, 'CRYO-GEYSER CHILL!', '#6ef0ff');
+          }
+        }
+      } else if (h.kind === 'MAGMA_VENT') {
+        if (cycle > 0.05 && Math.random() < (active ? 0.85 : 0.3)) {
+          this.particles.push({
+            x: h.x + (Math.random() - 0.5) * 20,
+            y: h.y - 4,
+            vx: (Math.random() - 0.5) * 45,
+            vy: active ? -195 - Math.random() * 120 : -55 - Math.random() * 45,
+            color: Math.random() < 0.45 ? '#ffd66b' : '#ff5e3a',
+            size: active ? 5.2 : 3.2,
+            life: 0.65,
+            maxLife: 0.65,
+          });
+        }
+        if (active && inHoriz && r.y > h.y - 155) {
+          r.vy -= 320 * dt;
+          r.energy = Math.max(0, r.energy - 16 * stats.hazardMitigation * dt);
+          this.activeHazardBanner = { text: 'MAGMA VENT ERUPTION · THERMAL HAZARD!', color: '#ff5e3a' };
+          if (this.hazardWarnTimer <= 0) {
+            this.hazardWarnTimer = 1.25;
+            this.addFloatText(r.x, r.y - 42, 'THERMAL HEAT HAZARD!', '#ff5e3a');
+            this.game.audio.playAlert();
+          }
+        }
+      } else if (h.kind === 'LAVA_POOL') {
+        if (Math.random() < 0.3) {
+          this.particles.push({
+            x: h.x + (Math.random() - 0.5) * h.width,
+            y: h.y - 2,
+            vx: (Math.random() - 0.5) * 16,
+            vy: -35 - Math.random() * 45,
+            color: Math.random() < 0.5 ? '#ff9a42' : '#ff4d4d',
+            size: 3.4,
+            life: 0.55,
+            maxLife: 0.55,
+          });
+        }
+        if (inHoriz && r.y > h.y - 34) {
+          r.energy = Math.max(0, r.energy - 14 * stats.hazardMitigation * dt);
+          this.activeHazardBanner = { text: 'MOLTEN LAVA FISSURE · JUMP [W] TO CLEAR!', color: '#ff7b47' };
+          if (this.hazardWarnTimer <= 0) {
+            this.hazardWarnTimer = 1.3;
+            this.addFloatText(r.x, r.y - 42, 'HEAT OVERLOAD!', '#ff7b47');
+          }
+        }
+      } else if (h.kind === 'EM_STORM') {
+        const stormOn = cycle > -0.15;
+        if (stormOn && Math.random() < 0.45) {
+          this.particles.push({
+            x: h.x + (Math.random() - 0.5) * h.width,
+            y: h.y - 10 - Math.random() * 140,
+            vx: (Math.random() - 0.5) * 90,
+            vy: (Math.random() - 0.5) * 90,
+            color: Math.random() < 0.5 ? '#56c2ff' : '#ffe066',
+            size: 2.6,
+            life: 0.25,
+            maxLife: 0.25,
+          });
+        }
+        if (stormOn && inHoriz && r.y > h.y - 175) {
+          r.energy = Math.max(0, r.energy - 13 * stats.hazardMitigation * dt);
+          r.vx += (Math.sin(this.time * 38) * 90) * dt;
+          this.activeHazardBanner = { text: 'EM STORM ZONE · SENSOR & DRIVE INTERFERENCE', color: '#ffe066' };
+          if (this.hazardWarnTimer <= 0) {
+            this.hazardWarnTimer = 1.4;
+            this.addFloatText(r.x, r.y - 42, 'EM INTERFERENCE!', '#ffe066');
+          }
+        }
+      } else if (h.kind === 'HARMONIC_SURGE') {
+        if (active && inHoriz && r.y > h.y - 140) {
+          // Harmonic low-G surge lifts rover effortlessly and gently charges capacitors
+          r.vy -= 360 * dt;
+          r.energy = Math.min(r.maxEnergy, r.energy + 6 * dt);
+          this.activeHazardBanner = { text: 'HARMONIC RESONANCE SURGE · LOW-G LIFT', color: '#c896ff' };
+        }
+      } else if (h.kind === 'ACID_POOL') {
+        if (Math.random() < 0.3) {
+          this.particles.push({
+            x: h.x + (Math.random() - 0.5) * h.width,
+            y: h.y - 3,
+            vx: (Math.random() - 0.5) * 14,
+            vy: -30 - Math.random() * 32,
+            color: '#d7ff5e',
+            size: 3.4,
+            life: 0.5,
+            maxLife: 0.5,
+          });
+        }
+        if (inHoriz && r.y > h.y - 32) {
+          r.energy = Math.max(0, r.energy - 12 * stats.hazardMitigation * dt);
+          this.activeHazardBanner = { text: 'ACID MIRE HAZARD · JUMP [W] TO CLEAR!', color: '#d7ff5e' };
+        }
+      } else if (h.kind === 'DUST_DEVIL') {
+        if (active && inHoriz && r.y > h.y - 130) {
+          r.vx += Math.cos(this.time * 2 + h.phase) * 180 * dt;
+          r.vy -= 260 * dt;
+          this.activeHazardBanner = { text: 'SANDSTORM GUST · LATERAL WIND SHEAR', color: '#ffb36b' };
+        }
+      } else {
+        // SPORE_VENT gentle updraft
+        if (active && Math.random() < 0.45) {
+          this.particles.push({
+            x: h.x + (Math.random() - 0.5) * 14,
+            y: h.y - 4,
+            vx: (Math.random() - 0.5) * 18,
+            vy: -130 - Math.random() * 90,
+            color: this.biome.atmo,
+            size: 4.5,
+            life: 0.65,
+            maxLife: 0.65,
+          });
+        }
+        if (active && inHoriz && r.y > h.y - 115) {
+          r.vy -= 420 * dt;
+          r.grounded = false;
+        }
+      }
+    }
   }
 
   tryInteract() {
@@ -504,7 +846,6 @@ export class SurfaceExplorer {
         return;
       }
     }
-    // Pressing E anywhere else triggers safe remote orbital extraction if desired
     this.game.ascendToOrbit();
   }
 
@@ -528,13 +869,17 @@ export class SurfaceExplorer {
       ctx.fill();
     }
 
-    // 3. Dramatic Giant Ringed Planet & Sister Moon on the Alien Horizon!
+    // 2b. Distinct Biome Sky Phenomena (Polar Auroras, Volcanic Glow, Floating Crystals, EM Lightning!)
+    this._renderBiomeSkyExtras(ctx, w, h);
+
+    // 3. Giant Ringed Planet & Parent Star on the Alien Horizon
     this._renderHorizonBodies(ctx, w, h);
 
-    // 4. Three Parallax Mountain / Mesa Ridges
+    // 4. Three Parallax Mountain / Biome Silhouette Ridges
     this._renderParallaxRidge(ctx, w, h, 0.14, 0.54, 72, b.skyMid, 0.72, 1.3);
     this._renderParallaxRidge(ctx, w, h, 0.3, 0.62, 58, b.groundDeep, 0.85, 2.7);
     this._renderParallaxRidge(ctx, w, h, 0.52, 0.70, 44, b.groundMid, 0.92, 4.1);
+    this._renderBiomeParallaxProps(ctx, w, h);
 
     // 5. World Space Camera Transform
     ctx.save();
@@ -542,15 +887,21 @@ export class SurfaceExplorer {
     const camTop = this.camera.y - h * 0.52;
     ctx.translate(-camLeft, -camTop);
 
-    // 6. Layered Procedural Terrain with Sedimentary Strata
+    // 6. Layered Procedural Terrain with Biome-Specific Surface Details
     this._renderTerrain(ctx, camLeft, camLeft + w, camTop + h);
+
+    // 6b. Distinct Biome Hazards (Magma Vents, Lava Pools, Cryo-Geysers, EM Storm Zones, Harmonic Pylons)
+    for (const hz of this.hazards) {
+      if (hz.x < camLeft - 140 || hz.x > camLeft + w + 140) continue;
+      this._renderBiomeHazard(ctx, hz);
+    }
 
     // 7. Parked ASTRALIS-IV Lander Shuttle & Recall Beacon
     this._renderLander(ctx);
 
-    // 8. Surface Features (Crystal Spires, Ore Outcrops, Alien Bio-Flora, Monoliths, Beacons)
+    // 8. Surface Features (Crystals, Ore, Bio-Flora, Monoliths, Cryo Cores, Thermal Taps, Energy Nodes, Salvage Beacons)
     for (const f of this.features) {
-      if (f.depleted || f.x < camLeft - 120 || f.x > camLeft + w + 120) continue;
+      if (f.depleted || f.x < camLeft - 140 || f.x > camLeft + w + 140) continue;
       this._renderFeature(ctx, f);
     }
 
@@ -615,31 +966,150 @@ export class SurfaceExplorer {
 
     // Context prompt above rover if near landmark
     if (this.nearbyInteract) {
-      ctx.fillStyle = 'rgba(6, 12, 26, 0.85)';
+      ctx.fillStyle = 'rgba(6, 12, 26, 0.88)';
       const txt = this.nearbyInteract.label;
       const tw = ctx.measureText(txt).width + 24;
-      ctx.fillRect(this.rover.x - tw / 2, this.rover.y - 72, tw, 24);
+      ctx.fillRect(this.rover.x - tw / 2, this.rover.y - 74, tw, 24);
       ctx.strokeStyle = '#38e8ff';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(this.rover.x - tw / 2, this.rover.y - 72, tw, 24);
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(this.rover.x - tw / 2, this.rover.y - 74, tw, 24);
       ctx.fillStyle = '#38e8ff';
-      ctx.fillText(txt, this.rover.x, this.rover.y - 56);
+      ctx.fillText(txt, this.rover.x, this.rover.y - 58);
     }
 
     ctx.restore();
 
-    // 13. Foreground Drifting Atmospheric Particles (Spores / Snow / Ash / Dust)
-    const pCol = b.particles === 'ASH' ? '#ff9a42' : b.particles === 'SNOW' ? '#d8f3ff' : b.crystal;
+    // 13. Foreground Drifting Atmospheric Particles (Driving Rain / Snow / Ash / Spores / Crystal Shards)
+    const pCol = this.biomeKey === 'VOLCANIC'
+      ? '#ff9a42'
+      : this.biomeKey === 'FROZEN'
+        ? '#e3f7ff'
+        : this.biomeKey === 'STORM_WRECK'
+          ? '#8dd8ff'
+          : b.crystal;
     for (const ap of this.atmoParticles) {
       const px = ((ap.x - this.camera.x * 0.25) % w + w) % w;
       const py = ap.y % h;
-      ctx.fillStyle = pCol;
-      ctx.globalAlpha = 0.25 + 0.35 * Math.sin(this.time * 2 + ap.phase);
-      ctx.beginPath();
-      ctx.arc(px, py, ap.size, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = 0.28 + 0.35 * Math.sin(this.time * 2 + ap.phase);
+      if (this.biomeKey === 'STORM_WRECK') {
+        ctx.strokeStyle = pCol;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(px - 10, py + 16);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = pCol;
+        ctx.beginPath();
+        ctx.arc(px, py, ap.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.globalAlpha = 1;
+
+    // 14. Active Biome Hazard Banner + On-Screen Directional Waypoint Arrow
+    this._renderSurfaceOverlayHUD(ctx, w, h);
+  }
+
+  _renderBiomeSkyExtras(ctx, w, h) {
+    if (this.biomeKey === 'FROZEN') {
+      // Polar Aurora Borealis shimmering ribbons
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let band = 0; band < 3; band++) {
+        ctx.beginPath();
+        for (let x = 0; x <= w; x += 32) {
+          const y = h * (0.14 + band * 0.06) + Math.sin(x * 0.0055 + this.time * 0.7 + band * 1.6) * 28;
+          if (x === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = band === 0 ? 'rgba(62, 245, 163, 0.22)' : band === 1 ? 'rgba(56, 232, 255, 0.20)' : 'rgba(185, 128, 255, 0.14)';
+        ctx.lineWidth = 26 - band * 4;
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (this.biomeKey === 'VOLCANIC') {
+      // Smoldering horizon magma-underlight glow
+      const pulse = 0.22 + 0.08 * Math.sin(this.time * 2.6);
+      const vg = ctx.createLinearGradient(0, h * 0.35, 0, h);
+      vg.addColorStop(0, 'rgba(255, 70, 30, 0)');
+      vg.addColorStop(1, `rgba(255, 95, 38, ${pulse})`);
+      ctx.fillStyle = vg;
+      ctx.fillRect(0, h * 0.35, w, h * 0.65);
+    } else if (this.biomeKey === 'STORM_WRECK') {
+      // Forked EM Lightning flashes in storm clouds
+      if (this.lightningFlash > 0.05 && this.lightningBolt) {
+        ctx.save();
+        ctx.fillStyle = `rgba(140, 215, 255, ${this.lightningFlash * 0.16})`;
+        ctx.fillRect(0, 0, w, h);
+
+        let lx = this.lightningBolt.xFrac * w;
+        let ly = 0;
+        ctx.strokeStyle = `rgba(215, 245, 255, ${this.lightningFlash})`;
+        ctx.shadowColor = '#56c2ff';
+        ctx.shadowBlur = 16;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(lx, ly);
+        for (let seg = 0; seg < 7; seg++) {
+          lx += Math.sin(this.lightningBolt.seed + seg * 3.1) * 34;
+          ly += h * 0.085;
+          ctx.lineTo(lx, ly);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  _renderBiomeParallaxProps(ctx, w, h) {
+    ctx.save();
+    for (const prop of this.backdropProps) {
+      const px = ((prop.x - this.camera.x * 0.35) % (w + 360) + (w + 360)) % (w + 360) - 180;
+      const py = h * (0.56 + prop.yFrac * 0.25);
+
+      if (this.biomeKey === 'CRYSTALLINE') {
+        // Floating levitating harmonic crystal shards in mid-sky
+        const bob = Math.sin(this.time * 1.4 + prop.phase) * 9;
+        const sc = prop.scale * 22;
+        ctx.save();
+        ctx.translate(px, h * 0.3 + prop.yFrac * 110 + bob);
+        ctx.fillStyle = 'rgba(185, 128, 255, 0.36)';
+        ctx.strokeStyle = 'rgba(226, 212, 255, 0.65)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(0, -sc * 1.4);
+        ctx.lineTo(sc * 0.55, 0);
+        ctx.lineTo(0, sc * 1.2);
+        ctx.lineTo(-sc * 0.55, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      } else if (this.biomeKey === 'STORM_WRECK') {
+        // Giant shattered cruiser hull ribs jutting from horizon
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(prop.tilt);
+        ctx.strokeStyle = 'rgba(95, 120, 148, 0.52)';
+        ctx.lineWidth = 5 * prop.scale;
+        ctx.beginPath();
+        ctx.arc(0, 20, 48 * prop.scale, Math.PI * 1.08, Math.PI * 1.85);
+        ctx.stroke();
+        ctx.restore();
+      } else if (this.biomeKey === 'BIOLUME') {
+        // Giant glowing alien fungal arches
+        ctx.save();
+        ctx.translate(px, py + 24);
+        ctx.strokeStyle = 'rgba(62, 245, 163, 0.26)';
+        ctx.lineWidth = 8 * prop.scale;
+        ctx.beginPath();
+        ctx.arc(0, 0, 56 * prop.scale, Math.PI, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    ctx.restore();
   }
 
   _renderHorizonBodies(ctx, w, h) {
@@ -701,10 +1171,16 @@ export class SurfaceExplorer {
     ctx.globalAlpha = alpha;
     ctx.beginPath();
     ctx.moveTo(0, h);
-    for (let x = 0; x <= w + 24; x += 24) {
+    const step = this.biomeKey === 'CRYSTALLINE' || this.biomeKey === 'VOLCANIC' ? 32 : 24;
+    for (let x = 0; x <= w + step; x += step) {
       const wx = x + this.camera.x * factor;
-      const y = h * baseFrac + Math.sin(wx * 0.0028 * freq + this.body.seed) * amp + Math.cos(wx * 0.0067 * freq) * (amp * 0.38);
-      ctx.lineTo(x, y);
+      let wave = Math.sin(wx * 0.0028 * freq + this.body.seed) * amp + Math.cos(wx * 0.0067 * freq) * (amp * 0.38);
+      if (this.biomeKey === 'VOLCANIC') {
+        wave = -Math.abs(wave) * 1.1; // Sharp volcanic cones!
+      } else if (this.biomeKey === 'DESERT') {
+        wave = Math.max(-amp * 0.45, Math.min(amp * 0.45, wave)); // Flat-topped mesas!
+      }
+      ctx.lineTo(x, h * baseFrac + wave);
     }
     ctx.lineTo(w, h);
     ctx.closePath();
@@ -716,7 +1192,6 @@ export class SurfaceExplorer {
     const startX = Math.max(0, Math.floor(minX / 16) * 16 - 16);
     const endX = Math.min(this.worldWidth, Math.ceil(maxX / 16) * 16 + 32);
 
-    // Main soil fill gradient
     const g = ctx.createLinearGradient(0, 310, 0, bottomY + 120);
     g.addColorStop(0, this.biome.groundTop);
     g.addColorStop(0.28, this.biome.groundMid);
@@ -732,10 +1207,10 @@ export class SurfaceExplorer {
     ctx.fillStyle = g;
     ctx.fill();
 
-    // Glowing alien horizon crust highlight
-    ctx.strokeStyle = this.biome.atmo;
-    ctx.lineWidth = 2.4;
-    ctx.globalAlpha = 0.65;
+    // Biome-specific glowing crust & subsurface detail
+    ctx.strokeStyle = this.biomeKey === 'FROZEN' ? '#e8fbff' : this.biomeKey === 'VOLCANIC' ? '#ff7b47' : this.biome.atmo;
+    ctx.lineWidth = this.biomeKey === 'FROZEN' ? 3.5 : 2.5;
+    ctx.globalAlpha = this.biomeKey === 'FROZEN' ? 0.85 : 0.65;
     ctx.beginPath();
     for (let x = startX; x <= endX; x += 16) {
       const y = this.getTerrainY(x);
@@ -745,8 +1220,14 @@ export class SurfaceExplorer {
     ctx.stroke();
     ctx.globalAlpha = 1;
 
-    // Sedimentary strata bands underneath
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    // Sedimentary / Biome Strata bands
+    ctx.strokeStyle = this.biomeKey === 'VOLCANIC'
+      ? 'rgba(255, 110, 48, 0.22)'
+      : this.biomeKey === 'FROZEN'
+        ? 'rgba(210, 245, 255, 0.24)'
+        : this.biomeKey === 'CRYSTALLINE'
+          ? 'rgba(200, 150, 255, 0.22)'
+          : 'rgba(255,255,255,0.08)';
     ctx.lineWidth = 2;
     for (const offset of [28, 66, 112]) {
       ctx.beginPath();
@@ -759,20 +1240,132 @@ export class SurfaceExplorer {
     }
   }
 
+  _renderBiomeHazard(ctx, h) {
+    const cycle = Math.sin(this.time * 1.45 + h.phase);
+    const active = cycle > 0.35;
+    ctx.save();
+    ctx.translate(h.x, h.y);
+
+    if (h.kind === 'CRYO_GEYSER') {
+      // Frosted glacial fissure cone + pressurized cyan-white column
+      ctx.fillStyle = '#33638a';
+      ctx.strokeStyle = '#9beeff';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(-22, 4);
+      ctx.lineTo(-10, -14);
+      ctx.lineTo(10, -14);
+      ctx.lineTo(22, 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      if (active) {
+        const colG = ctx.createLinearGradient(0, -165, 0, -10);
+        colG.addColorStop(0, 'rgba(110, 240, 255, 0)');
+        colG.addColorStop(0.5, 'rgba(180, 248, 255, 0.42)');
+        colG.addColorStop(1, 'rgba(255, 255, 255, 0.72)');
+        ctx.fillStyle = colG;
+        ctx.fillRect(-13, -165, 26, 155);
+      }
+    } else if (h.kind === 'MAGMA_VENT') {
+      // Scorched volcanic basalt vent + erupting magma jet
+      ctx.fillStyle = '#2b1312';
+      ctx.strokeStyle = '#ff6d3b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-26, 6);
+      ctx.lineTo(-13, -16);
+      ctx.lineTo(13, -16);
+      ctx.lineTo(26, 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Glowing magma core
+      ctx.fillStyle = active ? '#ffd66b' : '#ff5e3a';
+      ctx.fillRect(-10, -15, 20, 6);
+
+      if (active) {
+        const mg = ctx.createLinearGradient(0, -165, 0, -12);
+        mg.addColorStop(0, 'rgba(255, 94, 58, 0)');
+        mg.addColorStop(0.55, 'rgba(255, 130, 50, 0.55)');
+        mg.addColorStop(1, 'rgba(255, 230, 120, 0.85)');
+        ctx.fillStyle = mg;
+        ctx.fillRect(-14, -165, 28, 153);
+      }
+    } else if (h.kind === 'LAVA_POOL') {
+      const lg = ctx.createLinearGradient(-h.width / 2, 0, h.width / 2, 0);
+      lg.addColorStop(0, 'rgba(255, 70, 30, 0.1)');
+      lg.addColorStop(0.5, 'rgba(255, 185, 65, 0.95)');
+      lg.addColorStop(1, 'rgba(255, 70, 30, 0.1)');
+      ctx.fillStyle = lg;
+      ctx.fillRect(-h.width / 2, -6, h.width, 12);
+
+      const glow = ctx.createRadialGradient(0, -4, 6, 0, -4, h.width * 0.72);
+      glow.addColorStop(0, 'rgba(255, 110, 40, 0.45)');
+      glow.addColorStop(1, 'rgba(255, 70, 30, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(0, -4, h.width * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (h.kind === 'EM_STORM') {
+      const stormOn = cycle > -0.15;
+      const eg = ctx.createLinearGradient(0, -185, 0, 0);
+      eg.addColorStop(0, 'rgba(86, 194, 255, 0)');
+      eg.addColorStop(0.5, stormOn ? 'rgba(86, 194, 255, 0.24)' : 'rgba(86, 194, 255, 0.08)');
+      eg.addColorStop(1, stormOn ? 'rgba(255, 224, 102, 0.32)' : 'rgba(86, 194, 255, 0.1)');
+      ctx.fillStyle = eg;
+      ctx.fillRect(-h.width / 2, -185, h.width, 188);
+
+      if (stormOn) {
+        // Live crackling zigzag EM lightning arc inside zone
+        ctx.strokeStyle = '#ffe066';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        let ax = Math.sin(this.time * 18 + h.phase) * 16;
+        ctx.moveTo(ax, -175);
+        for (let s = 1; s <= 5; s++) {
+          ax = Math.sin(this.time * 28 + s * 4.1 + h.phase) * (h.width * 0.32);
+          ctx.lineTo(ax, -175 + s * 34);
+        }
+        ctx.stroke();
+      }
+      ctx.font = '700 9px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = stormOn ? '#ffe066' : 'rgba(140, 210, 255, 0.65)';
+      ctx.fillText('EM STORM ZONE', 0, -188);
+    } else if (h.kind === 'HARMONIC_SURGE') {
+      // Resonant crystalline uplift pad
+      ctx.strokeStyle = '#c896ff';
+      ctx.lineWidth = 2;
+      const rPulse = ((this.time * 48 + h.phase * 20) % 54) + 10;
+      ctx.globalAlpha = 1 - rPulse / 64;
+      ctx.beginPath();
+      ctx.ellipse(0, -6, rPulse, rPulse * 0.35, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#c896ff';
+      ctx.fillRect(-16, -6, 32, 6);
+    } else if (h.kind === 'ACID_POOL') {
+      ctx.fillStyle = 'rgba(205, 255, 70, 0.82)';
+      ctx.fillRect(-h.width / 2, -5, h.width, 10);
+    }
+    ctx.restore();
+  }
+
   _renderLander(ctx) {
     const lx = this.landerX;
     const ly = this.getTerrainY(lx);
     ctx.save();
     ctx.translate(lx, ly);
 
-    // Recall vertical cyan beacon beam
     const beamG = ctx.createLinearGradient(0, -180, 0, 0);
     beamG.addColorStop(0, 'rgba(56, 232, 255, 0)');
     beamG.addColorStop(1, 'rgba(56, 232, 255, 0.24)');
     ctx.fillStyle = beamG;
     ctx.fillRect(-18, -180, 36, 180);
 
-    // Landing struts
     ctx.strokeStyle = '#89b8d9';
     ctx.lineWidth = 3.2;
     ctx.beginPath();
@@ -786,7 +1379,6 @@ export class SurfaceExplorer {
     ctx.lineTo(48, 0);
     ctx.stroke();
 
-    // Parked ASTRALIS-IV hull
     ctx.fillStyle = '#d6e7f7';
     ctx.strokeStyle = '#6ec8f0';
     ctx.lineWidth = 1.8;
@@ -800,7 +1392,6 @@ export class SurfaceExplorer {
     ctx.fill();
     ctx.stroke();
 
-    // Glowing cockpit & ramp light
     ctx.fillStyle = '#38e8ff';
     ctx.beginPath();
     ctx.ellipse(0, -35, 13, 6.5, 0, 0, Math.PI * 2);
@@ -823,7 +1414,6 @@ export class SurfaceExplorer {
     if (f.kind === 'CRYSTAL') {
       const col = f.resourceType === 'isotopes' ? '#c485ff' : this.biome.crystal;
       const sc = f.scale || 1;
-      // Glow halo
       const g = ctx.createRadialGradient(0, -24 * sc, 4, 0, -24 * sc, 48 * sc);
       g.addColorStop(0, rgbToCss(hexToRgb(col).r, hexToRgb(col).g, hexToRgb(col).b, 0.45));
       g.addColorStop(1, 'rgba(0,0,0,0)');
@@ -832,7 +1422,6 @@ export class SurfaceExplorer {
       ctx.arc(0, -24 * sc, 48 * sc, 0, Math.PI * 2);
       ctx.fill();
 
-      // 3 faceted crystal spires
       for (const [ox, h, w] of [[-12, 34, 9], [0, 52, 13], [13, 30, 8]]) {
         ctx.fillStyle = col;
         ctx.strokeStyle = '#ffffff';
@@ -860,35 +1449,26 @@ export class SurfaceExplorer {
       ctx.fill();
       ctx.stroke();
 
-      // Amber metallic glints
       ctx.fillStyle = '#ffb347';
       ctx.fillRect(-8 * sc, -14 * sc, 7 * sc, 4 * sc);
       ctx.fillRect(5 * sc, -11 * sc, 6 * sc, 4 * sc);
     } else if (f.kind === 'BIO') {
-      // Swaying bioluminescent alien flora
       const sway = Math.sin(this.time * 2.1 + f.x) * 6;
-      ctx.strokeStyle = '#3ef5a3';
+      const floraCol = this.biomeKey === 'FROZEN' ? '#8ef5ff' : this.biomeKey === 'VOLCANIC' ? '#ff8b42' : this.biomeKey === 'CRYSTALLINE' ? '#d4a6ff' : '#3ef5a3';
+      ctx.strokeStyle = floraCol;
       ctx.lineWidth = 2.6;
       for (const ox of [-9, 0, 9]) {
         ctx.beginPath();
         ctx.moveTo(ox, 2);
         ctx.quadraticCurveTo(ox + sway * 0.5, -18, ox + sway, -32 - Math.abs(ox));
         ctx.stroke();
-        ctx.fillStyle = f.scanned ? '#38e8ff' : '#a8ffdf';
+        ctx.fillStyle = f.scanned ? '#38e8ff' : '#e6fff5';
         ctx.beginPath();
         ctx.arc(ox + sway, -32 - Math.abs(ox), 4.5, 0, Math.PI * 2);
         ctx.fill();
       }
     } else if (f.kind === 'MONOLITH') {
-      // Towering ancient alien obelisk with glowing glyphs
-      const g = ctx.createRadialGradient(0, -58, 8, 0, -58, 95);
-      g.addColorStop(0, 'rgba(196, 133, 255, 0.45)');
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(0, -58, 95, 0, Math.PI * 2);
-      ctx.fill();
-
+      this._renderPoiBeacon(ctx, f, '#c485ff', 132);
       ctx.fillStyle = '#18142b';
       ctx.strokeStyle = f.resolved ? '#3ef5a3' : '#c485ff';
       ctx.lineWidth = 2.2;
@@ -902,14 +1482,117 @@ export class SurfaceExplorer {
       ctx.fill();
       ctx.stroke();
 
-      // Animated glyph bars
       ctx.fillStyle = f.resolved ? '#3ef5a3' : '#38e8ff';
       for (let i = 0; i < 4; i++) {
         ctx.globalAlpha = 0.45 + 0.55 * Math.sin(this.time * 3 + i);
         ctx.fillRect(-6, -92 + i * 20, 12, 5);
       }
       ctx.globalAlpha = 1;
+    } else if (f.kind === 'CRYO_CORE') {
+      // Sub-Glacial Cryo Core Containment Spire
+      this._renderPoiBeacon(ctx, f, '#6ef0ff', 112);
+      ctx.fillStyle = '#12314d';
+      ctx.strokeStyle = f.resolved ? '#3ef5a3' : '#6ef0ff';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(-24, 4);
+      ctx.lineTo(-16, -72);
+      ctx.lineTo(0, -96);
+      ctx.lineTo(16, -72);
+      ctx.lineTo(24, 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Glowing cryogenic core tube
+      ctx.fillStyle = '#b5f8ff';
+      ctx.fillRect(-7, -64, 14, 44);
+      ctx.strokeStyle = '#6ef0ff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(0, -42, 26, 8, Math.sin(this.time * 1.4) * 0.15, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (f.kind === 'THERMAL_TAP') {
+      // Geothermal Magma Tap Siphon Tower
+      this._renderPoiBeacon(ctx, f, '#ff7b47', 116);
+      ctx.fillStyle = '#2b1918';
+      ctx.strokeStyle = f.resolved ? '#3ef5a3' : '#ff7b47';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(-26, 4);
+      ctx.lineTo(-18, -32);
+      ctx.lineTo(-9, -86);
+      ctx.lineTo(9, -86);
+      ctx.lineTo(18, -32);
+      ctx.lineTo(26, 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Incandescent siphon core
+      ctx.fillStyle = '#ffd66b';
+      ctx.beginPath();
+      ctx.arc(0, -56, 9 + Math.sin(this.time * 5) * 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (f.kind === 'ENERGY_NODE') {
+      // Floating Crystalline Harmonic Energy Node
+      this._renderPoiBeacon(ctx, f, '#c896ff', 108);
+      // Carved ruin pedestal
+      ctx.fillStyle = '#241842';
+      ctx.strokeStyle = '#c896ff';
+      ctx.lineWidth = 2;
+      ctx.fillRect(-20, -14, 40, 16);
+      ctx.strokeRect(-20, -14, 40, 16);
+
+      // Levitating spinning octahedron
+      const bob = Math.sin(this.time * 2.8) * 7;
+      ctx.save();
+      ctx.translate(0, -58 + bob);
+      ctx.fillStyle = f.resolved ? '#3ef5a3' : '#e2c4ff';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(0, -24);
+      ctx.lineTo(16, 0);
+      ctx.lineTo(0, 24);
+      ctx.lineTo(-16, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    } else if (f.kind === 'SALVAGE_BEACON') {
+      // Crashed Cruiser Salvage Wreckage Module
+      this._renderPoiBeacon(ctx, f, '#56c2ff', 98);
+      ctx.fillStyle = '#2a3647';
+      ctx.strokeStyle = f.resolved ? '#3ef5a3' : '#56c2ff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-36, 4);
+      ctx.lineTo(-26, -34);
+      ctx.lineTo(18, -42);
+      ctx.lineTo(36, -12);
+      ctx.lineTo(32, 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Emergency amber strobe mast
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.moveTo(8, -40);
+      ctx.lineTo(14, -72);
+      ctx.stroke();
+      if (!f.resolved && Math.sin(this.time * 6) > 0) {
+        ctx.fillStyle = '#ffb347';
+        ctx.shadowColor = '#ffb347';
+        ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.arc(14, -72, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      }
     } else if (f.kind === 'BEACON') {
+      this._renderPoiBeacon(ctx, f, '#ffb347', 74);
       ctx.fillStyle = '#475569';
       ctx.strokeStyle = '#ffb347';
       ctx.lineWidth = 1.6;
@@ -922,7 +1605,6 @@ export class SurfaceExplorer {
       ctx.fill();
       ctx.stroke();
 
-      // Antenna + blinking beacon
       ctx.strokeStyle = '#cbd5e1';
       ctx.beginPath();
       ctx.moveTo(0, -22);
@@ -936,7 +1618,6 @@ export class SurfaceExplorer {
       }
     }
 
-    // Drill HP bar if partially drilled
     if (f.maxHp && f.hp < f.maxHp) {
       ctx.fillStyle = 'rgba(5, 10, 22, 0.85)';
       ctx.fillRect(-20, -64, 40, 5);
@@ -944,6 +1625,94 @@ export class SurfaceExplorer {
       ctx.fillRect(-20, -64, 40 * clamp(f.hp / f.maxHp, 0, 1), 5);
     }
 
+    ctx.restore();
+  }
+
+  _renderPoiBeacon(ctx, f, color, labelY) {
+    const rgb = hexToRgb(color);
+    const g = ctx.createRadialGradient(0, -48, 8, 0, -48, 90);
+    g.addColorStop(0, rgbToCss(rgb.r, rgb.g, rgb.b, f.resolved ? 0.16 : 0.42));
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, -48, 90, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (!f.resolved) {
+      const colG = ctx.createLinearGradient(0, -200, 0, 0);
+      colG.addColorStop(0, rgbToCss(rgb.r, rgb.g, rgb.b, 0));
+      colG.addColorStop(1, rgbToCss(rgb.r, rgb.g, rgb.b, 0.18));
+      ctx.fillStyle = colG;
+      ctx.fillRect(-10, -200, 20, 200);
+    }
+
+    ctx.font = '700 10px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = f.resolved ? '#3ef5a3' : color;
+    ctx.fillText(f.resolved ? `${f.label || f.kind} · COMPLETE` : (f.label || f.kind), 0, -labelY);
+  }
+
+  _renderSurfaceOverlayHUD(ctx, w, h) {
+    // 1. Active Hazard Banner (centered cleanly under top HUD bar)
+    if (this.activeHazardBanner) {
+      const txt = `⚠ ${this.activeHazardBanner.text}`;
+      ctx.save();
+      ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const tw = ctx.measureText(txt).width + 26;
+      const bx = (w - tw) * 0.5;
+      const by = 78;
+      ctx.fillStyle = 'rgba(8, 12, 24, 0.88)';
+      ctx.strokeStyle = this.activeHazardBanner.color;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(bx, by, tw, 26, 6) : ctx.rect(bx, by, tw, 26);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = this.activeHazardBanner.color;
+      ctx.textAlign = 'center';
+      ctx.fillText(txt, w * 0.5, by + 16.5);
+      ctx.restore();
+    }
+
+    // 2. On-Screen Directional Waypoint Arrow toward active surface POI (or Lander)
+    const obj = this.game.getActiveObjective ? this.game.getActiveObjective() : null;
+    if (!obj || obj.surfaceTargetX === undefined) return;
+    const dx = obj.surfaceTargetX - this.rover.x;
+    if (Math.abs(dx) < 130) return;
+
+    const dir = dx >= 0 ? 1 : -1;
+    const color = obj.accent || '#c485ff';
+    const label = `${obj.surfaceTargetLabel || 'WAYPOINT'} · ${Math.round(Math.abs(dx))}m`;
+    const ex = dir > 0 ? w - 42 : 42;
+    const ey = h * 0.44;
+
+    ctx.save();
+    ctx.translate(ex, ey);
+    ctx.fillStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.moveTo(dir * 14, 0);
+    ctx.lineTo(-dir * 7, -9);
+    ctx.lineTo(-dir * 3, 0);
+    ctx.lineTo(-dir * 7, 9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const tw = ctx.measureText(label).width + 16;
+    const lx = dir > 0 ? -tw - 14 : 14;
+    ctx.fillStyle = 'rgba(6, 12, 26, 0.88)';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(lx, -10, tw, 20, 4) : ctx.rect(lx, -10, tw, 20);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.textAlign = 'left';
+    ctx.fillText(label, lx + 8, 3.5);
     ctx.restore();
   }
 
@@ -981,11 +1750,9 @@ export class SurfaceExplorer {
     ctx.fill();
     ctx.stroke();
 
-    // Accent stripe & cargo rack
     ctx.fillStyle = '#ffb347';
     ctx.fillRect(-20, -5, 22, 4);
 
-    // Cockpit visor
     ctx.fillStyle = '#38e8ff';
     ctx.beginPath();
     ctx.moveTo(r.facing > 0 ? 6 : -6, -13);
@@ -994,7 +1761,6 @@ export class SurfaceExplorer {
     ctx.closePath();
     ctx.fill();
 
-    // Sensor mast & radar dish
     ctx.strokeStyle = '#94a3b8';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -1006,12 +1772,10 @@ export class SurfaceExplorer {
     ctx.arc(-10, -31, 3.2, 0, Math.PI * 2);
     ctx.fill();
 
-    // 6-Wheel Articulated Bogie Suspension (3 visible pairs on side view, rendered with twin rims!)
     const wheelXs = [-20, 0, 20];
     for (let i = 0; i < wheelXs.length; i++) {
       const wx = wheelXs[i];
       const wy = 9 + Math.sin(r.wheelPhase + i) * 0.8;
-      // Strut
       ctx.strokeStyle = '#64748b';
       ctx.lineWidth = 2.2;
       ctx.beginPath();
@@ -1019,7 +1783,6 @@ export class SurfaceExplorer {
       ctx.lineTo(wx, wy);
       ctx.stroke();
 
-      // Tire
       ctx.fillStyle = '#182230';
       ctx.strokeStyle = '#94a3b8';
       ctx.lineWidth = 1.8;
@@ -1028,7 +1791,6 @@ export class SurfaceExplorer {
       ctx.fill();
       ctx.stroke();
 
-      // Rotating spokes
       ctx.save();
       ctx.translate(wx, wy);
       ctx.rotate(r.wheelPhase);

@@ -87,6 +87,11 @@ export const CRAFT_RECIPES = [
     name: 'Synthesize Deuterium Fuel',
     desc: 'Refine raw ore into +45 Deuterium Fuel.',
     cost: { ore: 8, credits: 25 },
+    getStatus: (state, stats) => {
+      const cur = Math.round(state.resources.fuel);
+      const max = stats.maxFuel;
+      return { label: `Fuel ${cur}/${max}`, isFull: state.resources.fuel >= max - 0.01 };
+    },
     effect: (state) => {
       const stats = getComputedStats(state.upgrades);
       const gain = Math.min(45, stats.maxFuel - state.resources.fuel);
@@ -100,6 +105,11 @@ export const CRAFT_RECIPES = [
     name: 'Nano-Alloy Hull Repair',
     desc: 'Deploy nanite weave to restore +40 Hull Integrity.',
     cost: { ore: 10, credits: 35 },
+    getStatus: (state, stats) => {
+      const cur = Math.round(state.resources.hull);
+      const max = stats.maxHull;
+      return { label: `Hull ${cur}/${max}`, isFull: state.resources.hull >= max - 0.01 };
+    },
     effect: (state) => {
       const stats = getComputedStats(state.upgrades);
       const gain = Math.min(40, stats.maxHull - state.resources.hull);
@@ -113,6 +123,10 @@ export const CRAFT_RECIPES = [
     name: 'Forge Warp Cell',
     desc: 'Condense crystals and isotopes into +1 Warp Cell.',
     cost: { crystals: 8, isotopes: 1, credits: 60 },
+    getStatus: (state) => ({
+      label: `Warp Cells ${Math.floor(state.resources.warpCells)}`,
+      isFull: false,
+    }),
     effect: (state) => {
       state.resources.warpCells += 1;
       return { ok: true, msg: 'Forged +1 Warp Cell for interstellar jumps.' };
@@ -123,6 +137,10 @@ export const CRAFT_RECIPES = [
     name: 'Assemble Orbital Probe',
     desc: 'Fabricate +1 Deep-Space Probe for anomaly encounters.',
     cost: { ore: 6, crystals: 4, credits: 30 },
+    getStatus: (state) => ({
+      label: `Probes ${Math.floor(state.resources.probes)}`,
+      isFull: false,
+    }),
     effect: (state) => {
       state.resources.probes += 1;
       return { ok: true, msg: 'Assembled +1 Orbital Survey Probe.' };
@@ -133,6 +151,10 @@ export const CRAFT_RECIPES = [
     name: 'Refine & Transmit Ore',
     desc: 'Convert 12 Ore into +110 Xenolith Credits (frees cargo).',
     cost: { ore: 12 },
+    getStatus: (state, stats) => ({
+      label: `Ore ${Math.floor(state.resources.ore)} · Cargo ${cargoUsed(state.resources)}/${stats.maxCargo}`,
+      isFull: false,
+    }),
     effect: (state) => {
       state.resources.credits += 110;
       return { ok: true, msg: 'Refined 12 Ore for +110 Xenoliths.' };
@@ -143,6 +165,10 @@ export const CRAFT_RECIPES = [
     name: 'Refine & Transmit Crystals',
     desc: 'Convert 6 Crystals into +150 Xenolith Credits (frees cargo).',
     cost: { crystals: 6 },
+    getStatus: (state, stats) => ({
+      label: `Crystals ${Math.floor(state.resources.crystals)} · Cargo ${cargoUsed(state.resources)}/${stats.maxCargo}`,
+      isFull: false,
+    }),
     effect: (state) => {
       state.resources.credits += 150;
       return { ok: true, msg: 'Refined 6 Crystals for +150 Xenoliths.' };
@@ -153,6 +179,11 @@ export const CRAFT_RECIPES = [
     name: 'Emergency Beacon Fuel Drop',
     desc: 'Spend 75 Xenoliths for +35 emergency Deuterium Fuel.',
     cost: { credits: 75 },
+    getStatus: (state, stats) => {
+      const cur = Math.round(state.resources.fuel);
+      const max = stats.maxFuel;
+      return { label: `Fuel ${cur}/${max}`, isFull: state.resources.fuel >= max - 0.01 };
+    },
     effect: (state) => {
       const stats = getComputedStats(state.upgrades);
       if (state.resources.fuel >= stats.maxFuel) return { ok: false, msg: 'Deuterium tanks already full.' };

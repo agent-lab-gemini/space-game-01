@@ -554,6 +554,128 @@ export const ENCOUNTERS = {
       },
     ],
   },
+
+  surface_cryo_core: {
+    id: 'surface_cryo_core',
+    category: 'WORLDS',
+    tag: 'SUB-GLACIAL CRYO CORE',
+    title: 'Frozen Core Vault',
+    visual: 'ANOMALY',
+    accent: '#6ef0ff',
+    desc: 'Embedded beneath translucent glacial ribs stands a pressurized cryo-containment spire. Supercooled liquid deuterium shimmers inside frosted quartz coils while aurora ribbons dance overhead.',
+    codexTitle: 'Sub-Glacial Cryo Core',
+    codexText: 'An automated cryogenic stabilizer preserving hyper-pure deuterium ice and rare isotopic inclusions beneath frozen crusts.',
+    choices: [
+      {
+        label: 'Siphon Cryo-Deuterium & Isotope Core',
+        hint: 'Safe · +40 Ship Fuel, +2 Isotopes, +140 Xenoliths, Rover Recharge',
+        action: (ctx) => {
+          ctx.addResources({ fuel: 40, isotopes: 2, credits: 140 });
+          ctx.rechargeRover();
+          return 'Cryogenic transfer lines lock smoothly into Pathfinder-2, beaming forty units of pure Deuterium to ASTRALIS-IV and condensing two pristine isotopes! (+40 Fuel, +2 Isotopes, +140 Xenoliths, Rover Recharged)';
+        },
+      },
+      {
+        label: 'Thermal-Crack Deep Ice Matrix',
+        req: { laser: 2 },
+        hint: 'Requires Plasma Beam Tier 2 · +12 Crystals, +3 Isotopes, +200 Xenoliths',
+        action: (ctx) => {
+          ctx.addResources({ crystals: 12, isotopes: 3, credits: 200, fuel: 25 });
+          ctx.rechargeRover();
+          return 'Precision thermal pulsing fractures the glacial seal cleanly, exposing ultra-dense cryo-crystals and heavy isotopes! (+12 Crystals, +3 Isotopes, +200 Xenoliths, +25 Fuel)';
+        },
+      },
+    ],
+  },
+
+  surface_thermal_tap: {
+    id: 'surface_thermal_tap',
+    category: 'WORLDS',
+    tag: 'GEOTHERMAL MAGMA TAP',
+    title: 'Obsidian Thermal Siphon',
+    visual: 'MONOLITH',
+    accent: '#ff7b47',
+    desc: 'Anchored into a glowing basalt fissure, an ancient volcanic collector channels magma updrafts into incandescent power manifolds. Radiant heat shimmers against Pathfinder-2’s visor.',
+    codexTitle: 'Volcanic Thermal Siphon',
+    codexText: 'Geothermal converter forged from heat-resistant obsidian alloys to harvest planetary mantle isotopes.',
+    choices: [
+      {
+        label: 'Tap Thermal Capacitor & Refine Ore',
+        hint: 'Safe · +18 Ore, +2 Isotopes, +170 Xenoliths, Rover Recharge',
+        action: (ctx) => {
+          ctx.addResources({ ore: 18, isotopes: 2, credits: 170 });
+          ctx.rechargeRover();
+          return 'The siphon vents a golden flare and transfers super-refined volcanic ore and isotopes into your hopper while topping off Rover power! (+18 Ore, +2 Isotopes, +170 Xenoliths, Rover Recharged)';
+        },
+      },
+      {
+        label: 'Overdrive Mantle Core Extractor',
+        req: { hull: 2 },
+        hint: 'Requires Composite Hull Tier 2 · +4 Isotopes, +1 Warp Cell, +210 Xenoliths',
+        action: (ctx) => {
+          ctx.addResources({ isotopes: 4, warpCells: 1, credits: 210 });
+          ctx.rechargeRover();
+          return 'Reinforced thermal shielding holds steady as deep-mantle plasma condenses into four rare isotopes and a charged Warp Cell! (+4 Isotopes, +1 Warp Cell, +210 Xenoliths)';
+        },
+      },
+    ],
+  },
+
+  surface_energy_node: {
+    id: 'surface_energy_node',
+    category: 'RELICS & ANOMALIES',
+    tag: 'HARMONIC ENERGY NODE',
+    title: 'Resonant Crystal Conduit',
+    visual: 'RELAY',
+    accent: '#c896ff',
+    desc: 'A levitating octahedron of pure violet quartz spins effortlessly above a carved ruin pedestal, humming in harmony with the five Ancient Relays across the sector.',
+    codexTitle: 'Surface Harmonic Energy Node',
+    codexText: 'A crystalline energy resonator linked to the builders’ sector-wide harmonic grid. Recharges surface vehicles and amplifies crystal synthesis.',
+    choices: [
+      {
+        label: 'Attune Rover Array & Harvest Resonant Lattice',
+        hint: 'Safe · +10 Crystals, +2 Isotopes, +165 Xenoliths, Full Rover Overcharge',
+        action: (ctx) => {
+          ctx.addResources({ crystals: 10, isotopes: 2, credits: 165 });
+          ctx.rechargeRover();
+          return 'Harmonic arcs bridge into Pathfinder-2’s capacitors, fully recharging rover power and crystallizing ten radiant shards! (+10 Crystals, +2 Isotopes, +165 Xenoliths, Rover Recharged)';
+        },
+      },
+    ],
+  },
+
+  surface_salvage_wreck: {
+    id: 'surface_salvage_wreck',
+    category: 'RELICS & ANOMALIES',
+    tag: 'STORM WRECKAGE SALVAGE',
+    title: 'Downed Cruiser Salvage Beacon',
+    visual: 'DERELICT',
+    accent: '#56c2ff',
+    desc: 'Blue-white EM lightning arcs across the ribs of a shattered expedition cruiser half-buried in storm-scoured slate. Inside the armored engineering pod, an emergency salvage beacon still pulses.',
+    codexTitle: 'Storm-World Cruiser Wreckage',
+    codexText: 'Hull remains of an earlier frontier vessel downed by intense electromagnetic storms. Its shielded vault preserved usable warp components.',
+    choices: [
+      {
+        label: 'Extract Shielded Engineering Vault',
+        hint: 'Safe · +16 Ore, +1 Warp Cell, +30 Fuel, +150 Xenoliths, Rover Recharge',
+        action: (ctx) => {
+          ctx.addResources({ ore: 16, warpCells: 1, fuel: 30, credits: 150 });
+          ctx.rechargeRover();
+          return 'Pathfinder-2 cracks the storm-sealed cargo latches, recovering structural alloy, thirty Deuterium, and an intact Warp Cell! (+16 Ore, +1 Warp Cell, +30 Fuel, +150 Xenoliths)';
+        },
+      },
+      {
+        label: 'Bypass EM Capacitor for Black-Box Data',
+        req: { scanner: 2 },
+        hint: 'Requires Sensor Suite Tier 2 · +280 Xenoliths, +2 Isotopes, +1 Probe',
+        action: (ctx) => {
+          ctx.addResources({ credits: 280, isotopes: 2, probes: 1, fuel: 25 });
+          ctx.rechargeRover();
+          return 'Shielded interferometry pulls intact survey charts and an undamaged Orbital Probe straight from the storm-lashed hull! (+280 Xenoliths, +2 Isotopes, +1 Probe, +25 Fuel)';
+        },
+      },
+    ],
+  },
 };
 
 export function getEncounter(id) {

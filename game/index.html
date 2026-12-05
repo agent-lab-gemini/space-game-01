@@ -41,6 +41,7 @@
       <div id="seed-label" class="title-seed">SECTOR SEED #42077</div>
       <div class="title-controls">
         <span><kbd>WASD</kbd> Fly / Drive Rover</span>
+        <span><kbd>V</kbd> Cockpit / Orbital View</span>
         <span><kbd>CLICK</kbd> Target / Autopilot</span>
         <span><kbd>SPACE</kbd> Scan / Mine / Drill</span>
         <span><kbd>E</kbd> Deploy Rover / Interact</span>
@@ -82,6 +83,7 @@
       </div>
 
       <div class="hud-nav-btns">
+        <button id="btn-view" class="btn btn-sm btn-view-toggle" title="Toggle Orbital / First-Person Cockpit View (V)">[V] COCKPIT</button>
         <button id="btn-map" class="btn btn-sm" title="Star Map (M)">[M] MAP</button>
         <button id="btn-refit" class="btn btn-sm" title="Engineering Refit (U)">[U] REFIT</button>
         <button id="btn-codex" class="btn btn-sm" title="Discovery Codex (L)">[L] CODEX</button>
@@ -105,6 +107,20 @@
       <div id="target-tags" class="chip-row"></div>
       <p id="target-lore" class="target-lore"></p>
       <button id="btn-target-action" class="btn btn-primary btn-block">DEPLOY ROVER [E]</button>
+    </aside>
+
+    <!-- Top-Right Next Objective Tracker -->
+    <aside id="hud-objective" class="hud-objective glass-panel" aria-label="Active Mission Objective">
+      <div class="panel-head">
+        <span id="obj-kicker" class="panel-kicker">NEXT OBJECTIVE · STEP 1</span>
+        <button id="btn-obj-focus" class="btn-mini" title="Focus Active Objective">TRACK</button>
+      </div>
+      <div id="obj-title" class="obj-title">SCAN VERIDIA PRIME</div>
+      <div id="obj-desc" class="obj-desc">Approach Veridia Prime and hold [SPACE] to complete orbital scan.</div>
+      <div class="obj-footer">
+        <span id="obj-meta" class="obj-meta">RELAYS 0/5</span>
+        <div id="obj-pips" class="obj-pips" aria-label="Harmonic Relay Progress"></div>
+      </div>
     </aside>
 
     <!-- Bottom-Left Live Discovery & Telemetry Log -->

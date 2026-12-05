@@ -101,6 +101,9 @@ export class SpaceRenderer {
     const isVolcanic = body.biomeKey === 'VOLCANIC';
     const isBiolume = body.biomeKey === 'BIOLUME';
     const isCrystal = body.biomeKey === 'CRYSTALLINE';
+    const isFrozen = body.biomeKey === 'FROZEN';
+    const isStormWreck = body.biomeKey === 'STORM_WRECK';
+    const isToxic = body.biomeKey === 'TOXIC';
 
     const img = ctx.createImageData(size, size);
     const data = img.data;
@@ -126,6 +129,14 @@ export class SpaceRenderer {
           n = noise.fbm(sx * 2.5 + 3.1, sy * 2.5 - 1.7, 4);
           if (isCrystal) {
             n = Math.abs(n * 2 - 1);
+          } else if (isFrozen) {
+            // Glacial ice plates with sharp fissure ridges
+            const ridge = 1 - Math.abs(noise.fbm(sx * 4.2, sy * 4.2, 3) * 2 - 1);
+            n = clamp(n * 0.65 + ridge * 0.45, 0, 1);
+          } else if (isStormWreck || isToxic) {
+            // Swirling cyclonic storm bands
+            const sw = noise.fbm(sx * 2.8 + sy * 1.4, sy * 3.2 - sx * 1.1, 4);
+            n = clamp(n * 0.5 + sw * 0.5, 0, 1);
           }
         }
 
@@ -141,23 +152,33 @@ export class SpaceRenderer {
         let cb = lerp(cA.b, cB.b, f);
 
         // Polar ice caps on terrestrial/frozen worlds
-        if (!isGas && (body.biomeKey === 'TERRESTRIAL' || body.biomeKey === 'FROZEN') && Math.abs(dy) > 0.74 + (n - 0.5) * 0.14) {
-          cr = lerp(cr, 232, 0.75);
-          cg = lerp(cg, 246, 0.75);
-          cb = lerp(cb, 255, 0.75);
+        if (!isGas && (body.biomeKey === 'TERRESTRIAL' || isFrozen) && Math.abs(dy) > (isFrozen ? 0.52 : 0.74) + (n - 0.5) * 0.14) {
+          cr = lerp(cr, 232, 0.78);
+          cg = lerp(cg, 246, 0.78);
+          cb = lerp(cb, 255, 0.78);
         }
 
-        // Glowing lava cracks or bioluminescent veins
-        if (isVolcanic && n > 0.67) {
-          const glow = clamp((n - 0.67) * 5, 0, 1);
+        // Biome signature orbital glow veins
+        if (isVolcanic && n > 0.62) {
+          const glow = clamp((n - 0.62) * 4.8, 0, 1);
           cr = lerp(cr, 255, glow);
-          cg = lerp(cg, 155, glow * 0.85);
-          cb = lerp(cb, 50, glow * 0.4);
+          cg = lerp(cg, 145, glow * 0.85);
+          cb = lerp(cb, 42, glow * 0.4);
         } else if (isBiolume && n > 0.63) {
           const glow = clamp((n - 0.63) * 4.5, 0, 1);
           cr = lerp(cr, 80, glow * 0.5);
           cg = lerp(cg, 255, glow);
           cb = lerp(cb, 195, glow * 0.9);
+        } else if (isCrystal && n > 0.68) {
+          const glow = clamp((n - 0.68) * 4.2, 0, 1);
+          cr = lerp(cr, 224, glow * 0.8);
+          cg = lerp(cg, 175, glow * 0.7);
+          cb = lerp(cb, 255, glow);
+        } else if (isStormWreck && n > 0.72) {
+          const arc = clamp((n - 0.72) * 5, 0, 1);
+          cr = lerp(cr, 130, arc * 0.7);
+          cg = lerp(cg, 230, arc * 0.9);
+          cb = lerp(cb, 255, arc);
         }
 
         // Subtle cloud wisps on terrestrial/biolume
@@ -283,7 +304,28 @@ export class SpaceRenderer {
 
     // 8. Planets, Gas Giants, Derelicts, Harmonic Relays, Silent Reach Gate
     for (const body of currentSystem.bodies) {
-      this._renderBody(ctx, body, time, cam.zoom, space.selectedBodyId === body.id, game.state.relaysDecoded);
+      this._renderBody(ctx, body, time, cam.zoom, space.selectedBodyId === body.id, game.state.relaysDecoded, space);
+    }
+
+    // 8b. Active Manual Scan Radar Pulses
+    if (space.scanPulses && space.scanPulses.length) {
+      for (const sp of space.scanPulses) {
+        const a = clamp(sp.life / sp.maxLife, 0, 1);
+        const rgb = hexToRgb(sp.color || '#38e8ff');
+        ctx.save();
+        ctx.strokeStyle = rgbToCss(rgb.r, rgb.g, rgb.b, a * 0.85);
+        ctx.lineWidth = (2.6 / cam.zoom) * (0.4 + 0.6 * a);
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sp.r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = rgbToCss(rgb.r, rgb.g, rgb.b, a * 0.22);
+        ctx.lineWidth = 8 / cam.zoom;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, Math.max(4, sp.r - 4), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // 9. Ancient Sentinel Drones
@@ -355,9 +397,128 @@ export class SpaceRenderer {
 
     ctx.restore();
 
+    // 15b. On-Screen Directional Waypoint Arrows (Objective & Selected Target)
+    if (game.mode !== 'TITLE') {
+      this._renderSpaceWaypoints(ctx, w, h, game);
+    }
+
     // 16. Warp Jump Hyperspace Streak Effect
     if (warpAnim.active) {
       this._renderWarpOverlay(ctx, w, h, warpAnim.progress);
+    }
+  }
+
+  _renderSpaceWaypoints(ctx, w, h, game) {
+    const { space, time } = game;
+    const cam = space.camera;
+    const obj = game.getActiveObjective ? game.getActiveObjective() : null;
+    const objBody = obj && obj.targetBody ? obj.targetBody : null;
+    const selBody = space.getSelectedBody();
+
+    const toScreen = (wx, wy) => ({
+      x: (wx - cam.x) * cam.zoom + w * 0.5,
+      y: (wy - cam.y) * cam.zoom + h * 0.5,
+    });
+
+    const shipScr = toScreen(space.ship.x, space.ship.y);
+
+    const drawWaypoint = (body, color, tagPrefix, isPrimary) => {
+      if (!body) return;
+      const tgt = toScreen(body.x, body.y);
+      const dx = tgt.x - shipScr.x;
+      const dy = tgt.y - shipScr.y;
+      const scrDist = Math.hypot(dx, dy);
+      const angle = Math.atan2(dy, dx);
+      const km = Math.round(space.getEdgeDistance(body));
+
+      // 1) Crisp ship-orbiting directional chevron pointing toward the target (always visible when > 65px away)
+      if (scrDist > 68) {
+        const orbitR = isPrimary ? 48 : 38;
+        const ax = shipScr.x + Math.cos(angle) * orbitR;
+        const ay = shipScr.y + Math.sin(angle) * orbitR;
+        ctx.save();
+        ctx.translate(ax, ay);
+        ctx.rotate(angle);
+        ctx.fillStyle = color;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 10;
+        ctx.beginPath();
+        ctx.moveTo(9, 0);
+        ctx.lineTo(-5, -5.5);
+        ctx.lineTo(-2.5, 0);
+        ctx.lineTo(-5, 5.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 2) Screen-edge clamped directional waypoint indicator when target is off-screen
+      const padL = 96;
+      const padR = 96;
+      const padT = 92;
+      const padB = 92;
+      const offScreen = tgt.x < padL || tgt.x > w - padR || tgt.y < padT || tgt.y > h - padB;
+      if (!offScreen) return;
+
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+      const vx = tgt.x - cx;
+      const vy = tgt.y - cy;
+      const edgeAngle = Math.atan2(vy, vx);
+      const halfW = w * 0.5 - 92;
+      const halfH = h * 0.5 - 88;
+      const scaleX = Math.abs(vx) > 0.001 ? halfW / Math.abs(vx) : Infinity;
+      const scaleY = Math.abs(vy) > 0.001 ? halfH / Math.abs(vy) : Infinity;
+      const t = Math.min(scaleX, scaleY);
+      const ex = clamp(cx + vx * t, 88, w - 88);
+      const ey = clamp(cy + vy * t, 86, h - 84);
+
+      const pulse = 0.8 + 0.2 * Math.sin(time * 5.2);
+      ctx.save();
+      ctx.translate(ex, ey);
+
+      // Glowing directional arrow head
+      ctx.save();
+      ctx.rotate(edgeAngle);
+      ctx.fillStyle = color;
+      ctx.globalAlpha = pulse;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.moveTo(15, 0);
+      ctx.lineTo(-7, -9);
+      ctx.lineTo(-3, 0);
+      ctx.lineTo(-7, 9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Compact telemetry pill next to the arrow
+      const label = `${tagPrefix}${body.name.toUpperCase()} · ${km} km`;
+      ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const tw = ctx.measureText(label).width + 14;
+      const lx = clamp(-tw * 0.5, -(ex - 16), (w - 16) - ex - tw);
+      const ly = ey < h * 0.5 ? 16 : -32;
+      ctx.fillStyle = 'rgba(6, 12, 26, 0.88)';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(lx, ly, tw, 18, 4) : ctx.rect(lx, ly, tw, 18);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = color;
+      ctx.textAlign = 'left';
+      ctx.fillText(label, lx + 7, ly + 12.5);
+      ctx.restore();
+    };
+
+    // Always point to the mission objective body in violet/accent, and selected target in cyan if different
+    if (objBody) {
+      drawWaypoint(objBody, (obj && obj.accent) || '#c485ff', 'OBJ: ', true);
+    }
+    if (selBody && (!objBody || selBody.id !== objBody.id)) {
+      drawWaypoint(selBody, '#38e8ff', '', !objBody);
     }
   }
 
@@ -515,9 +676,13 @@ export class SpaceRenderer {
     }
   }
 
-  _renderBody(ctx, body, time, zoom, isSelected, relaysDecoded) {
+  _renderBody(ctx, body, time, zoom, isSelected, relaysDecoded, space) {
     ctx.save();
     ctx.translate(body.x, body.y);
+
+    const inScan = space ? space.isInScanRange(body) : false;
+    const inInteract = space ? space.isInInteractRange(body) : false;
+    const isScanningNow = space && space.scanningBodyId === body.id;
 
     if (body.kind === 'PLANET' || body.kind === 'GAS_GIANT') {
       const sprite = this.getPlanetCanvas(body);
@@ -557,18 +722,58 @@ export class SpaceRenderer {
       this._renderGate(ctx, body, time, relaysDecoded.length >= 5);
     }
 
-    // Scan progress arc
-    if (body.scanProgress > 0 && !body.scanned) {
-      ctx.strokeStyle = '#38e8ff';
-      ctx.lineWidth = 3 / zoom;
+    // Active Manual Scan Progress Ring + Sweeping Radar Arc
+    if ((body.scanProgress > 0 || isScanningNow) && !body.scanned) {
+      const ringR = body.radius + 14 / zoom;
+      // Track ring
+      ctx.strokeStyle = 'rgba(56, 232, 255, 0.22)';
+      ctx.lineWidth = 4.5 / zoom;
       ctx.beginPath();
-      ctx.arc(0, 0, body.radius + 12 / zoom, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * body.scanProgress);
+      ctx.arc(0, 0, ringR, 0, Math.PI * 2);
       ctx.stroke();
+
+      // Filled progress arc
+      ctx.strokeStyle = '#38e8ff';
+      ctx.shadowColor = '#38e8ff';
+      ctx.shadowBlur = 10;
+      ctx.lineWidth = 4.5 / zoom;
+      ctx.beginPath();
+      ctx.arc(0, 0, ringR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * body.scanProgress);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      // Sweeping radar echo ring when actively scanning
+      if (isScanningNow) {
+        const pulseT = (time * 1.9) % 1;
+        ctx.strokeStyle = `rgba(62, 245, 163, ${(1 - pulseT) * 0.75})`;
+        ctx.lineWidth = 2 / zoom;
+        ctx.beginPath();
+        ctx.arc(0, 0, body.radius + (8 + pulseT * 34) / zoom, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Percentage readout badge above body
+      const pct = Math.round(body.scanProgress * 100);
+      ctx.font = `700 ${Math.max(10, Math.round(11 / zoom))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#38e8ff';
+      ctx.fillText(isScanningNow ? `SCANNING ${pct}%` : `SCAN PAUSED ${pct}% · HOLD [SPACE]`, 0, -(body.radius + 22 / zoom));
+    } else if (!body.scanned && inScan && (isSelected || body.landable)) {
+      // Subtle dashed scan-ready ring when in range and ready for manual [SPACE] scan
+      ctx.save();
+      ctx.strokeStyle = `rgba(56, 232, 255, ${0.35 + 0.25 * Math.sin(time * 4)})`;
+      ctx.lineWidth = 1.6 / zoom;
+      ctx.setLineDash([6 / zoom, 6 / zoom]);
+      ctx.beginPath();
+      ctx.arc(0, 0, body.radius + 11 / zoom, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
     }
 
     // Target selection brackets
     if (isSelected) {
-      const br = body.radius + 14 / zoom;
+      const br = body.radius + 16 / zoom;
       const len = 10 / zoom;
       ctx.strokeStyle = '#38e8ff';
       ctx.lineWidth = 2 / zoom;
@@ -585,26 +790,40 @@ export class SpaceRenderer {
     const fontSize = Math.max(10, Math.round(12 / zoom));
     ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     ctx.textAlign = 'center';
-    const labelY = body.radius + (body.hasRings ? 26 : 19) / zoom;
+    const labelY = body.radius + (body.hasRings ? 28 : 21) / zoom;
     ctx.fillStyle = isSelected ? '#38e8ff' : body.kind === 'RELAY' || body.kind === 'GATE' ? '#d8b4ff' : 'rgba(218, 236, 255, 0.85)';
     ctx.fillText(body.name.toUpperCase(), 0, labelY);
 
-    // Subtle status pip next to label
-    const subTag = body.kind === 'RELAY'
-      ? (relaysDecoded.includes(body.relayIndex) ? 'DECODED' : 'HARMONIC RELAY')
-      : body.kind === 'GATE'
-        ? 'SILENT REACH GATE'
-        : body.kind === 'DERELICT'
-          ? (body.encounterResolved ? 'SALVAGED' : 'SIGNAL DETECTED')
-          : body.scanned
-            ? (body.landable ? 'LANDABLE · SURVEYED' : 'SURVEYED')
-            : 'UNSCANNED';
-    ctx.font = `500 ${Math.max(8, Math.round(9.5 / zoom))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-    ctx.fillStyle = body.scanned || (body.kind === 'RELAY' && relaysDecoded.includes(body.relayIndex))
-      ? '#3ef5a3'
-      : body.kind === 'DERELICT' || body.kind === 'RELAY' || body.kind === 'GATE'
-        ? '#ffb347'
-        : 'rgba(155, 185, 215, 0.72)';
+    // Clear status / action sub-tag underneath
+    let subTag;
+    let subCol;
+    if (body.kind === 'RELAY') {
+      const done = relaysDecoded.includes(body.relayIndex);
+      subTag = done ? 'DECODED' : inInteract ? 'HARMONIC RELAY · PRESS [E]' : 'HARMONIC RELAY';
+      subCol = done ? '#3ef5a3' : '#c485ff';
+    } else if (body.kind === 'GATE') {
+      subTag = inInteract ? 'SILENT REACH GATE · PRESS [E]' : 'SILENT REACH GATE';
+      subCol = '#ffd66b';
+    } else if (body.kind === 'DERELICT') {
+      subTag = body.encounterResolved ? 'SALVAGED' : inInteract ? 'DERELICT · PRESS [E]' : 'SIGNAL DETECTED';
+      subCol = body.encounterResolved ? '#3ef5a3' : '#ffb347';
+    } else if (!body.landable) {
+      subTag = body.scanned
+        ? (body.skimmable && body.fuelLeft > 0 ? 'ORBITAL SCAN ONLY · SKIM [SPACE]' : 'ORBITAL SCAN ONLY · SURVEYED')
+        : inScan
+          ? 'ORBITAL SCAN ONLY · HOLD [SPACE]'
+          : 'ORBITAL SCAN ONLY';
+      subCol = body.scanned ? '#ffb347' : 'rgba(255, 195, 110, 0.85)';
+    } else if (body.scanned) {
+      subTag = inInteract ? 'UNLOCKED · PRESS [E] TO LAND' : 'UNLOCKED · LANDABLE';
+      subCol = '#3ef5a3';
+    } else {
+      subTag = inScan ? 'LOCKED · HOLD [SPACE] TO SCAN' : 'UNSCANNED · SCAN TO UNLOCK';
+      subCol = inScan ? '#38e8ff' : 'rgba(155, 185, 215, 0.78)';
+    }
+
+    ctx.font = `600 ${Math.max(8, Math.round(9.5 / zoom))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.fillStyle = subCol;
     ctx.fillText(subTag, 0, labelY + 13 / zoom);
 
     ctx.restore();
@@ -960,10 +1179,13 @@ export class SpaceRenderer {
     }
 
     // Bodies
+    const obj = game.getActiveObjective ? game.getActiveObjective() : null;
+    const objBodyId = obj && obj.targetBody ? obj.targetBody.id : null;
     for (const b of sys.bodies) {
       const bx = cx + b.x * scale;
       const by = cy + b.y * scale;
       const selected = game.space.selectedBodyId === b.id;
+      const isObj = objBodyId === b.id;
       ctx.fillStyle = b.kind === 'RELAY' || b.kind === 'GATE'
         ? '#c485ff'
         : b.kind === 'DERELICT'
@@ -974,6 +1196,13 @@ export class SpaceRenderer {
       ctx.beginPath();
       ctx.arc(bx, by, b.kind === 'GAS_GIANT' ? 4.2 : 3.2, 0, Math.PI * 2);
       ctx.fill();
+      if (isObj) {
+        ctx.strokeStyle = '#c485ff';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(bx, by, 8.5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
       if (selected) {
         ctx.strokeStyle = '#38e8ff';
         ctx.lineWidth = 1.4;
@@ -1031,13 +1260,35 @@ export class SpaceRenderer {
     ctx.fillStyle = '#38e8ff';
     ctx.fillRect(lx - 3, h * 0.22, 6, 12);
 
-    // Features (crystals, monoliths, beacons)
+    // Biome hazard zones / vents on minimap
+    for (const hz of surf.hazards || surf.vents || []) {
+      const hx = (hz.x / worldW) * w;
+      ctx.fillStyle = hz.kind === 'MAGMA_VENT' || hz.kind === 'LAVA_POOL'
+        ? '#ff5e3a'
+        : hz.kind === 'CRYO_GEYSER'
+          ? '#6ef0ff'
+          : hz.kind === 'EM_STORM'
+            ? '#ffe066'
+            : hz.kind === 'HARMONIC_SURGE'
+              ? '#c485ff'
+              : 'rgba(255, 179, 71, 0.7)';
+      ctx.fillRect(hx - 2, h * 0.62, 4, 8);
+    }
+
+    // Features (crystals, monoliths, biome POIs, beacons)
     for (const f of surf.features) {
       if (f.depleted) continue;
       const fx = (f.x / worldW) * w;
-      ctx.fillStyle = f.kind === 'MONOLITH' ? '#c485ff' : f.kind === 'BEACON' ? '#ffb347' : '#3ef5a3';
+      const isMajor = Boolean(f.interactive);
+      ctx.fillStyle = f.accent
+        ? (f.resolved ? 'rgba(62,245,163,0.45)' : f.accent)
+        : f.kind === 'MONOLITH'
+          ? '#c485ff'
+          : f.kind === 'BEACON'
+            ? '#ffb347'
+            : '#3ef5a3';
       ctx.beginPath();
-      ctx.arc(fx, h * 0.42, f.kind === 'MONOLITH' ? 4 : 2.5, 0, Math.PI * 2);
+      ctx.arc(fx, isMajor ? h * 0.34 : h * 0.45, isMajor ? 4.2 : 2.3, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -1053,6 +1304,6 @@ export class SpaceRenderer {
 
     ctx.font = '600 9px ui-monospace, monospace';
     ctx.fillStyle = 'rgba(180,220,255,0.75)';
-    ctx.fillText('TERRAIN LIDAR', 8, 14);
+    ctx.fillText(`LIDAR · ${surf.body.biomeKey || 'SURFACE'}`, 8, 14);
   }
 }
