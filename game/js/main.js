@@ -1,0 +1,508 @@
+// Main game controller, state machine, persistence, input router, and loop for ASTRALIS: THE SILENT REACH.
+
+import { generateGalaxy } from './galaxy.js';
+import { getEncounter } from './encounters.js';
+import { getComputedStats } from './upgrades.js';
+import { AudioEngine } from './audio.js';
+import { SpaceRenderer } from './renderer.js';
+import { SpaceController } from './space.js';
+import { SurfaceExplorer } from './surface.js';
+import { UIManager } from './ui.js';
+
+const SAVE_KEY = 'astralis_silent_reach_save_v1';
+
+class AstralisGame {
+  constructor() {
+    this.canvas = document.getElementById('game-canvas');
+    this.ctx = this.canvas.getContext('2d');
+    this.minimapCanvas = document.getElementById('minimap-canvas');
+    this.minimapCtx = this.minimapCanvas.getContext('2d');
+
+    this.audio = new AudioEngine();
+    this.renderer = new SpaceRenderer();
+    this.space = new SpaceController(this);
+    this.ui = new UIManager(this);
+
+    this.pendingSeed = 42077;
+    this.mode = 'TITLE'; // TITLE | SPACE | SURFACE | STARMAP | REFIT | ENCOUNTER | CODEX | VICTORY | GAMEOVER
+    this.returnMode = 'SPACE';
+    this.surface = null;
+    this.time = 0;
+    this.warpAnim = { active: false, progress: 0, targetSystemId: null, swapped: false };
+
+    this.keys = new Set();
+    this.mouse = { x: 0, y: 0, down: false };
+
+    this._initFreshWorld(this.pendingSeed);
+    this.ui.refreshTitle(this._hasSavedGame(), this.pendingSeed);
+    this.ui.syncModeVisibility('TITLE');
+
+    this._bindInputs();
+    this._handleResize();
+    window.addEventListener('resize', () => this._handleResize());
+
+    this._exposeDebugHandle();
+
+    this._lastTime = performance.now();
+    requestAnimationFrame((t) => this._loop(t));
+  }
+
+  _initFreshWorld(seed) {
+    this.galaxy = generateGalaxy(seed);
+    this.currentSystem = this.galaxy.systems[0];
+    this.state = {
+      seed,
+      currentSystemId: 0,
+      resources: {
+        fuel: 120,
+        hull: 100,
+        ore: 12,
+        crystals: 4,
+        isotopes: 0,
+        warpCells: 3,
+        probes: 2,
+        credits: 150,
+      },
+      upgrades: {
+        ionDrive: 1,
+        warpCore: 1,
+        scanner: 1,
+        laser: 1,
+        hull: 1,
+        rover: 1,
+      },
+      relaysDecoded: [],
+      codex: [
+        {
+          id: 'intro_mission',
+          category: 'HARMONIC RELAYS',
+          title: 'Directive: The Silent Reach',
+          system: 'Helios Verge',
+          text: 'Expedition vessel ASTRALIS-IV has entered Helios Verge. Scan uncharted worlds, deploy the Pathfinder-2 surface rover, and decode all 5 Ancient Harmonic Relays to awaken the Silent Reach Gate in Aethelgard Terminus.',
+        },
+      ],
+      log: [],
+      victoryAchieved: false,
+    };
+    this.renderer.planetCache.clear();
+    this.renderer.nebulaCache.clear();
+    this.space.enterSystem(this.currentSystem, true);
+    this.logEvent('ASTRALIS-IV entered Helios Verge. Veridia Prime and Harmonic Relay Alpha detected on lidar.', 'INFO');
+  }
+
+  rerollSeed() {
+    this.pendingSeed = Math.floor(10000 + Math.random() * 89999);
+    this._initFreshWorld(this.pendingSeed);
+    this.ui.refreshTitle(this._hasSavedGame(), this.pendingSeed);
+  }
+
+  startNewExpedition(seed) {
+    this._initFreshWorld(seed);
+    this.surface = null;
+    this.setMode('SPACE');
+    this.audio.setMode('SPACE');
+    this.ui.showToast('Expedition Launched', 'Scan Veridia Prime, press [E] to deploy Rover, or investigate Relay Alpha.', 'cyan');
+    this.saveGame();
+  }
+
+  continueSavedExpedition() {
+    if (!this.loadGame()) {
+      this.startNewExpedition(this.pendingSeed);
+      return;
+    }
+    this.surface = null;
+    this.setMode('SPACE');
+    this.audio.setMode('SPACE');
+    this.ui.showToast('Expedition Resumed', `Telemetry restored in ${this.currentSystem.name}.`, 'emerald');
+  }
+
+  setMode(newMode) {
+    if (newMode === 'SPACE' || newMode === 'SURFACE') {
+      this.returnMode = newMode;
+    }
+    this.mode = newMode;
+    this.ui.syncModeVisibility(newMode);
+    if (newMode !== 'SPACE' && newMode !== 'SURFACE') {
+      this.audio.setThrust(0);
+      this.audio.setBeam(false);
+    }
+  }
+
+  toggleModal(modalMode) {
+    if (this.mode === 'TITLE') return;
+    this.audio.unlock();
+    this.audio.playClick();
+    if (this.mode === modalMode) {
+      this.closeModals();
+    } else {
+      if (this.mode === 'SPACE' || this.mode === 'SURFACE') {
+        this.returnMode = this.mode;
+      }
+      this.setMode(modalMode);
+    }
+  }
+
+  closeModals() {
+    if (this.mode === 'TITLE') return;
+    this.setMode(this.returnMode || 'SPACE');
+  }
+
+  openEncounter(encounterId, body = null) {
+    const enc = getEncounter(encounterId);
+    if (this.mode === 'SPACE' || this.mode === 'SURFACE') {
+      this.returnMode = this.mode;
+    }
+    this.audio.playDiscovery();
+    this.ui.openEncounterModal(enc, body);
+    this.setMode('ENCOUNTER');
+  }
+
+  enterSurface(body) {
+    this.audio.playLanding();
+    this.surface = new SurfaceExplorer(this, body, this.currentSystem);
+    this.setMode('SURFACE');
+    this.audio.setMode('SURFACE');
+    this.logEvent(`Landed ASTRALIS-IV on ${body.name}. Pathfinder-2 rover deployed.`, 'INFO');
+    this.ui.showToast(`Landed on ${body.name}`, 'Drive with A/D, Jump with W, Core-Drill crystals with Space/Click.', 'emerald');
+    this.saveGame();
+  }
+
+  ascendToOrbit() {
+    if (!this.surface) return;
+    const name = this.surface.body.name;
+    this.audio.playLanding();
+    this.surface = null;
+    this.setMode('SPACE');
+    this.audio.setMode('SPACE');
+    this.logEvent(`Ascended from ${name} back into orbital flight.`, 'INFO');
+    this.ui.showToast('Orbital Insertion Complete', `ASTRALIS-IV back in orbit around ${name}.`, 'cyan');
+    this.saveGame();
+  }
+
+  warpToSystem(targetId) {
+    this.closeModals();
+    this.audio.playWarpJump();
+    this.warpAnim = { active: true, progress: 0, targetSystemId: targetId, swapped: false };
+    this.logEvent(`Initiated hyperlane warp jump to ${this.galaxy.systems[targetId].name}...`, 'INFO');
+  }
+
+  onBodyScanned(body) {
+    const stats = getComputedStats(this.state.upgrades);
+    const creditReward = Math.round(body.scanValue * stats.scanCreditMult);
+    this.state.resources.credits += creditReward;
+
+    let extraTxt = '';
+    if (Math.random() < stats.isotopeChance) {
+      this.state.resources.isotopes += 1;
+      extraTxt = ' & +1 Exotic Isotope';
+    }
+
+    this.audio.playScanComplete();
+    this.space.addFloatText(body.x, body.y - body.radius - 20, `SURVEYED +${creditReward} XENOLITHS`, '#3ef5a3');
+    this.logEvent(`Surveyed ${body.name} (${body.biomeLabel}) — +${creditReward} Xenoliths${extraTxt}.`, 'DISCOVERY');
+    this.ui.showToast(`Surveyed ${body.name}`, `+${creditReward} Xenoliths${extraTxt}${body.landable ? ' · Press [E] to Deploy Rover!' : ''}`, 'emerald');
+
+    this.addCodexEntry({
+      id: `scan_${body.id}`,
+      category: body.kind === 'RELAY' || body.kind === 'GATE' ? 'HARMONIC RELAYS' : body.kind === 'DERELICT' ? 'RELICS & ANOMALIES' : 'WORLDS',
+      title: `${body.name} (${body.biomeLabel})`,
+      system: this.currentSystem.name,
+      text: body.lore || `Orbital spectral analysis complete. Resource rating: ${body.richness}.`,
+    });
+    this.saveGame();
+  }
+
+  addCodexEntry(entry) {
+    if (this.state.codex.some((e) => e.id === entry.id)) return;
+    this.state.codex.unshift(entry);
+  }
+
+  logEvent(text, kind = 'INFO') {
+    const mins = Math.floor(this.time / 60);
+    const secs = Math.floor(this.time % 60);
+    const stamp = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    this.state.log.unshift({ time: stamp, text, kind });
+    if (this.state.log.length > 60) this.state.log.length = 60;
+    this.ui.updateLiveLog();
+  }
+
+  triggerVictory() {
+    this.state.victoryAchieved = true;
+    this.audio.playRelayChime();
+    this.logEvent('Silent Reach Gate activated! Expedition Victory achieved!', 'RELAY');
+    this.ui.showEndingModal(true);
+    this.setMode('VICTORY');
+    this.saveGame();
+  }
+
+  triggerGameOver(reason) {
+    this.audio.playAlert();
+    this.ui.showEndingModal(false, reason);
+    this.setMode('GAMEOVER');
+  }
+
+  emergencyRescue() {
+    const stats = getComputedStats(this.state.upgrades);
+    this.state.resources.hull = stats.maxHull;
+    this.state.resources.fuel = Math.max(this.state.resources.fuel, 80);
+    this.currentSystem = this.galaxy.systems[0];
+    this.state.currentSystemId = 0;
+    this.surface = null;
+    this.space.enterSystem(this.currentSystem, true);
+    this.setMode('SPACE');
+    this.logEvent('Emergency tow brought ASTRALIS-IV back to Helios Verge with hull restored.', 'INFO');
+    this.saveGame();
+  }
+
+  // ================= PERSISTENCE =================
+  _hasSavedGame() {
+    try {
+      return Boolean(localStorage.getItem(SAVE_KEY));
+    } catch {
+      return false;
+    }
+  }
+
+  saveGame() {
+    try {
+      const systemProgress = this.galaxy.systems.map((s) => ({
+        id: s.id,
+        visited: s.visited,
+        bodies: s.bodies.map((b) => ({
+          id: b.id,
+          scanned: b.scanned,
+          visitedSurface: b.visitedSurface,
+          encounterResolved: b.encounterResolved,
+          fuelLeft: b.fuelLeft,
+          surfaceMinedIds: b.surfaceMinedIds,
+          surfaceScannedIds: b.surfaceScannedIds,
+        })),
+        depletedAsts: s.asteroids.filter((a) => a.depleted).map((a) => a.id),
+      }));
+      const payload = {
+        state: this.state,
+        ship: { x: this.space.ship.x, y: this.space.ship.y, angle: this.space.ship.angle },
+        systemProgress,
+      };
+      localStorage.setItem(SAVE_KEY, JSON.stringify(payload));
+      this.ui.flashSaved();
+    } catch {
+      // Ignore storage quota / private mode failures cleanly
+    }
+  }
+
+  loadGame() {
+    try {
+      const raw = localStorage.getItem(SAVE_KEY);
+      if (!raw) return false;
+      const data = JSON.parse(raw);
+      if (!data || !data.state) return false;
+      this._initFreshWorld(data.state.seed || 42077);
+      this.state = data.state;
+
+      for (const sp of data.systemProgress || []) {
+        const sys = this.galaxy.systems[sp.id];
+        if (!sys) continue;
+        sys.visited = sp.visited;
+        const depSet = new Set(sp.depletedAsts || []);
+        for (const a of sys.asteroids) {
+          if (depSet.has(a.id)) a.depleted = true;
+        }
+        for (const bp of sp.bodies || []) {
+          const b = sys.bodies.find((x) => x.id === bp.id);
+          if (!b) continue;
+          b.scanned = bp.scanned;
+          b.scanProgress = bp.scanned ? 1 : 0;
+          b.visitedSurface = bp.visitedSurface;
+          b.encounterResolved = bp.encounterResolved;
+          b.fuelLeft = bp.fuelLeft;
+          b.surfaceMinedIds = bp.surfaceMinedIds || [];
+          b.surfaceScannedIds = bp.surfaceScannedIds || [];
+        }
+      }
+
+      this.currentSystem = this.galaxy.systems[this.state.currentSystemId] || this.galaxy.systems[0];
+      this.space.enterSystem(this.currentSystem, false);
+      if (data.ship) {
+        this.space.ship.x = data.ship.x;
+        this.space.ship.y = data.ship.y;
+        this.space.ship.angle = data.ship.angle;
+        this.space.camera.x = data.ship.x;
+        this.space.camera.y = data.ship.y;
+      }
+      this.ui.updateLiveLog();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // ================= INPUTS & RESIZE =================
+  _handleResize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.canvas.width = Math.floor(w * dpr);
+    this.canvas.height = Math.floor(h * dpr);
+    this.canvas.style.width = `${w}px`;
+    this.canvas.style.height = `${h}px`;
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.viewW = w;
+    this.viewH = h;
+  }
+
+  _bindInputs() {
+    window.addEventListener('keydown', (e) => {
+      this.audio.unlock();
+      if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(e.code)) {
+        e.preventDefault();
+      }
+      this.keys.add(e.code);
+
+      if (this.mode === 'TITLE') {
+        if (e.code === 'Enter' || e.code === 'Space') {
+          this.startNewExpedition(this.pendingSeed);
+        }
+        return;
+      }
+
+      if (e.code === 'Escape') {
+        if (this.mode !== 'SPACE' && this.mode !== 'SURFACE') this.closeModals();
+        return;
+      }
+      if (e.code === 'KeyM') {
+        if (this.mode === 'SURFACE') {
+          this.ui.showToast('In Planetary Atmosphere', 'Ascend to orbit [E] before engaging Star Map hyperdrive.', 'amber');
+        } else {
+          this.toggleModal('STARMAP');
+        }
+        return;
+      }
+      if (e.code === 'KeyU') {
+        this.toggleModal('REFIT');
+        return;
+      }
+      if (e.code === 'KeyL') {
+        this.toggleModal('CODEX');
+        return;
+      }
+
+      if (this.mode === 'SPACE') {
+        if (e.code === 'KeyE') this.space.tryContextInteract();
+        else if (e.code === 'KeyH' || e.code === 'Tab') this.space.cycleTarget();
+        else if (e.code === 'Equal' || e.code === 'NumpadAdd') this.space.adjustZoom(-1);
+        else if (e.code === 'Minus' || e.code === 'NumpadSubtract') this.space.adjustZoom(1);
+      } else if (this.mode === 'SURFACE' && this.surface) {
+        if (e.code === 'KeyE') this.surface.tryInteract();
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      this.keys.delete(e.code);
+    });
+
+    window.addEventListener('blur', () => {
+      this.keys.clear();
+      this.mouse.down = false;
+    });
+
+    this.canvas.addEventListener('mousemove', (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      this.mouse.x = e.clientX - rect.left;
+      this.mouse.y = e.clientY - rect.top;
+    });
+
+    this.canvas.addEventListener('mousedown', (e) => {
+      this.audio.unlock();
+      if (e.button === 0) this.mouse.down = true;
+      if (this.mode === 'SPACE') {
+        const rect = this.canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        const world = this.space.screenToWorld(sx, sy, this.viewW, this.viewH);
+        this.space.handleClick(world.x, world.y, e.button === 2);
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      this.mouse.down = false;
+    });
+
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    this.canvas.addEventListener('wheel', (e) => {
+      if (this.mode === 'SPACE') {
+        e.preventDefault();
+        this.space.adjustZoom(e.deltaY);
+      }
+    }, { passive: false });
+  }
+
+  // ================= MAIN LOOP =================
+  _loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - this._lastTime) / 1000));
+    this._lastTime = now;
+    this.time += dt;
+
+    // Warp jump transition
+    if (this.warpAnim.active) {
+      this.warpAnim.progress += dt * 1.15;
+      if (!this.warpAnim.swapped && this.warpAnim.progress >= 0.5) {
+        this.warpAnim.swapped = true;
+        const nextSys = this.galaxy.systems[this.warpAnim.targetSystemId];
+        nextSys.visited = true;
+        this.currentSystem = nextSys;
+        this.state.currentSystemId = nextSys.id;
+        this.space.enterSystem(nextSys, true);
+        this.logEvent(`Arrived in ${nextSys.name} (${nextSys.star.label}, ${nextSys.sectorName}).`, 'INFO');
+        this.ui.showToast(`Arrived: ${nextSys.name}`, `${nextSys.star.label} · ${nextSys.sectorName}`, 'cyan');
+        this.saveGame();
+      }
+      if (this.warpAnim.progress >= 1) {
+        this.warpAnim.active = false;
+      }
+    }
+
+    // Update active simulation
+    if (this.mode === 'SURFACE' && this.surface) {
+      this.surface.update(dt, this.keys, this.mouse, this.viewW, this.viewH);
+    } else {
+      this.space.update(dt, this.keys, this.mouse);
+    }
+
+    // Render active viewport
+    if (this.mode === 'SURFACE' && this.surface) {
+      this.surface.render(this.ctx, this.viewW, this.viewH);
+    } else {
+      this.renderer.renderSpace(this.ctx, this.viewW, this.viewH, this);
+    }
+
+    // Render Tactical Minimap & Refresh HUD
+    if (this.mode !== 'TITLE') {
+      this.renderer.renderMinimap(this.minimapCtx, this.minimapCanvas.width, this.minimapCanvas.height, this);
+      this.ui.updateHUD(now);
+    }
+
+    requestAnimationFrame((t) => this._loop(t));
+  }
+
+  _exposeDebugHandle() {
+    window.__ASTRALIS__ = {
+      getState: () => ({
+        mode: this.mode,
+        system: this.currentSystem.name,
+        systemId: this.currentSystem.id,
+        resources: { ...this.state.resources },
+        upgrades: { ...this.state.upgrades },
+        relaysDecoded: [...this.state.relaysDecoded],
+        codexCount: this.state.codex.length,
+        ship: { ...this.space.ship },
+        rover: this.surface ? { ...this.surface.rover } : null,
+      }),
+      listBodies: () => this.currentSystem.bodies.map((b) => ({ id: b.id, name: b.name, kind: b.kind, landable: b.landable, scanned: b.scanned })),
+    };
+  }
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  new AstralisGame();
+});

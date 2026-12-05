@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ASTRALIS: THE SILENT REACH</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <canvas id="game-canvas" aria-label="Astralis Space and Surface Viewport"></canvas>
+
+  <!-- TITLE SCREEN OVERLAY (floats over live animated star system) -->
+  <section id="title-screen" class="title-overlay">
+    <div class="title-card glass-panel">
+      <div class="title-emblem" aria-hidden="true">
+        <svg viewBox="0 0 120 120" width="84" height="84">
+          <defs>
+            <linearGradient id="emg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#38e8ff" />
+              <stop offset="100%" stop-color="#c485ff" />
+            </linearGradient>
+          </defs>
+          <circle cx="60" cy="60" r="48" fill="none" stroke="url(#emg)" stroke-width="1.5" stroke-dasharray="6 4" opacity="0.7" />
+          <ellipse cx="60" cy="60" rx="52" ry="18" fill="none" stroke="#38e8ff" stroke-width="1.6" transform="rotate(-24 60 60)" opacity="0.85" />
+          <polygon points="60,18 76,78 60,67 44,78" fill="#d8eeff" stroke="#38e8ff" stroke-width="1.8" />
+          <circle cx="60" cy="52" r="5" fill="#38e8ff" />
+        </svg>
+      </div>
+      <div class="title-kicker">DEEP SPACE EXPEDITION · VESSEL ASTRALIS-IV</div>
+      <h1 class="title-main">ASTRALIS</h1>
+      <div class="title-sub">THE SILENT REACH</div>
+      <p class="title-desc">
+        Chart 18 procedural star systems, deploy the <b>Pathfinder-2</b> rover onto alien worlds,
+        mine crystalline belts, and decode <b>5 Ancient Harmonic Relays</b> to awaken the Silent Reach Gate.
+      </p>
+      <div class="title-actions">
+        <button id="btn-launch" class="btn btn-primary btn-lg">LAUNCH EXPEDITION</button>
+        <button id="btn-continue" class="btn btn-accent btn-lg" style="display:none">CONTINUE EXPEDITION</button>
+        <button id="btn-reseed" class="btn btn-ghost">NEW SECTOR SEED</button>
+      </div>
+      <div id="seed-label" class="title-seed">SECTOR SEED #42077</div>
+      <div class="title-controls">
+        <span><kbd>WASD</kbd> Fly / Drive Rover</span>
+        <span><kbd>CLICK</kbd> Target / Autopilot</span>
+        <span><kbd>SPACE</kbd> Scan / Mine / Drill</span>
+        <span><kbd>E</kbd> Deploy Rover / Interact</span>
+        <span><kbd>M</kbd> Star Map</span>
+        <span><kbd>U</kbd> Refit</span>
+        <span><kbd>L</kbd> Codex</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- MAIN GAMEPLAY HUD -->
+  <div id="hud" class="hud hidden">
+    <!-- Top Telemetry Bar -->
+    <header class="hud-top glass-panel">
+      <div class="hud-loc">
+        <div class="hud-loc-row">
+          <span id="hud-sys-name" class="sys-title">HELIOS VERGE</span>
+          <span id="hud-mode-badge" class="badge badge-cyan">ORBITAL FLIGHT</span>
+          <span id="hud-relay-badge" class="badge badge-violet">RELAYS 0/5</span>
+        </div>
+        <div id="hud-sys-sub" class="sys-sub">G-Class Yellow · Core Frontier</div>
+      </div>
+
+      <div class="hud-resources">
+        <div class="res-bar-block">
+          <div class="res-bar-head"><span>FUEL</span><b id="res-fuel">120/120</b></div>
+          <div class="bar-track"><div id="bar-fuel" class="bar-fill bar-cyan" style="width:100%"></div></div>
+        </div>
+        <div class="res-bar-block">
+          <div class="res-bar-head"><span id="res-hull-label">HULL</span><b id="res-hull">100/100</b></div>
+          <div class="bar-track"><div id="bar-hull" class="bar-fill bar-emerald" style="width:100%"></div></div>
+        </div>
+        <div class="res-pill"><span class="dot dot-amber"></span><span>ORE</span><b id="res-ore">12</b></div>
+        <div class="res-pill"><span class="dot dot-cyan"></span><span>CRYSTAL</span><b id="res-crystals">4</b></div>
+        <div class="res-pill"><span class="dot dot-violet"></span><span>ISOTOPE</span><b id="res-isotopes">0</b></div>
+        <div class="res-pill"><span class="dot dot-emerald"></span><span>WARP</span><b id="res-warp">3</b></div>
+        <div class="res-pill"><span class="dot dot-gold"></span><span>XENOLITHS</span><b id="res-credits">150</b></div>
+        <div class="res-pill"><span>CARGO</span><b id="res-cargo">20/80</b></div>
+      </div>
+
+      <div class="hud-nav-btns">
+        <button id="btn-map" class="btn btn-sm" title="Star Map (M)">[M] MAP</button>
+        <button id="btn-refit" class="btn btn-sm" title="Engineering Refit (U)">[U] REFIT</button>
+        <button id="btn-codex" class="btn btn-sm" title="Discovery Codex (L)">[L] CODEX</button>
+        <button id="btn-mute" class="btn btn-sm btn-ghost">SFX: ON</button>
+        <span id="btn-save-ind" class="save-ind">AUTO-SYNC</span>
+      </div>
+    </header>
+
+    <!-- Left Target Telemetry Card -->
+    <aside class="hud-target glass-panel">
+      <div class="panel-head">
+        <span class="panel-kicker">TARGET TELEMETRY</span>
+        <button id="btn-cycle-target" class="btn-mini" title="Cycle Target (Tab / H)">NEXT [TAB]</button>
+      </div>
+      <div id="target-name" class="target-title">VERIDIA PRIME</div>
+      <div id="target-type" class="target-sub">Terrestrial Biosphere</div>
+      <div class="target-metrics">
+        <div><span>RANGE</span><b id="target-dist">95 km</b></div>
+        <div><span>STATUS</span><b id="target-status">UNSCANNED</b></div>
+      </div>
+      <div id="target-tags" class="chip-row"></div>
+      <p id="target-lore" class="target-lore"></p>
+      <button id="btn-target-action" class="btn btn-primary btn-block">DEPLOY ROVER [E]</button>
+    </aside>
+
+    <!-- Bottom-Left Live Discovery & Telemetry Log -->
+    <section class="hud-log glass-panel">
+      <div class="panel-head">
+        <span class="panel-kicker">EXPEDITION LOG</span>
+        <button id="btn-open-codex-log" class="btn-mini">FULL CODEX [L]</button>
+      </div>
+      <div id="live-log-list" class="live-log-list"></div>
+    </section>
+
+    <!-- Bottom-Right Tactical Minimap & Controls Strip -->
+    <section class="hud-minimap glass-panel">
+      <div class="panel-head">
+        <span class="panel-kicker">TACTICAL LIDAR</span>
+        <span class="panel-kicker-dim">SCROLL ZOOM</span>
+      </div>
+      <canvas id="minimap-canvas" width="176" height="176"></canvas>
+      <div id="hud-controls-hint" class="controls-hint">
+        WASD Fly · Click Target/Nav · Space Scan/Mine · E Land/Interact · M Star Map · U Refit · L Codex
+      </div>
+    </section>
+  </div>
+
+  <!-- STAR MAP MODAL -->
+  <div id="starmap-modal" class="modal-backdrop hidden">
+    <div class="modal-window modal-wide glass-panel">
+      <div class="modal-head">
+        <div>
+          <div class="panel-kicker">INTERSTELLAR HYPERLANE CHART · 18 SYSTEMS</div>
+          <h2>SECTOR STAR MAP</h2>
+        </div>
+        <div class="map-legend">
+          <span><i class="leg-dot leg-cur"></i>Current</span>
+          <span><i class="leg-dot leg-rel"></i>Harmonic Relay</span>
+          <span><i class="leg-dot leg-gate"></i>Silent Reach Gate</span>
+        </div>
+        <button id="btn-close-starmap" class="btn btn-sm">CLOSE [ESC]</button>
+      </div>
+      <div class="starmap-body">
+        <canvas id="starmap-canvas" width="760" height="470"></canvas>
+        <div id="starmap-dossier" class="starmap-dossier"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ENGINEERING REFIT & FABRICATION MODAL -->
+  <div id="refit-modal" class="modal-backdrop hidden">
+    <div class="modal-window modal-wide glass-panel">
+      <div class="modal-head">
+        <div>
+          <div class="panel-kicker">ASTRALIS-IV &amp; PATHFINDER-2 BAY</div>
+          <h2>ENGINEERING REFIT &amp; FABRICATION</h2>
+        </div>
+        <button id="btn-close-refit" class="btn btn-sm">CLOSE [ESC]</button>
+      </div>
+      <div class="refit-layout">
+        <div class="refit-col-left">
+          <div class="ship-schematic">
+            <svg viewBox="0 0 260 110" width="100%" height="105" aria-hidden="true">
+              <g stroke="#38e8ff" fill="none" stroke-width="1.4">
+                <polygon points="105,55 68,36 28,32 22,55 28,78 68,74" fill="rgba(56,232,255,0.08)" />
+                <polygon points="62,38 35,14 24,20 34,37" fill="rgba(56,232,255,0.12)" />
+                <polygon points="62,72 35,96 24,90 34,73" fill="rgba(56,232,255,0.12)" />
+                <ellipse cx="76" cy="55" rx="11" ry="5" fill="#38e8ff" />
+              </g>
+              <text x="64" y="104" fill="#89c4e8" font-size="9" text-anchor="middle" font-family="ui-monospace,monospace">ASTRALIS-IV</text>
+              <g stroke="#3ef5a3" fill="none" stroke-width="1.4" transform="translate(148, 30)">
+                <polygon points="10,32 14,16 32,12 56,12 72,24 72,34 10,34" fill="rgba(62,245,163,0.1)" />
+                <circle cx="20" cy="41" r="7" /><circle cx="42" cy="41" r="7" /><circle cx="64" cy="41" r="7" />
+                <line x1="28" y1="12" x2="28" y2="0" /><circle cx="28" cy="-2" r="2.5" fill="#3ef5a3" />
+              </g>
+              <text x="190" y="104" fill="#8ef5c8" font-size="9" text-anchor="middle" font-family="ui-monospace,monospace">PATHFINDER-2</text>
+            </svg>
+          </div>
+          <div id="refit-stats"></div>
+          <h4 class="sub-head">RESOURCE FABRICATION</h4>
+          <div id="refit-craft" class="craft-list"></div>
+        </div>
+        <div class="refit-col-right">
+          <h4 class="sub-head">SUBSYSTEM UPGRADES (4 TIERS EACH)</h4>
+          <div id="refit-upgrades" class="refit-grid"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ENCOUNTER MODAL -->
+  <div id="encounter-modal" class="modal-backdrop hidden">
+    <div class="modal-window modal-narrow glass-panel">
+      <div class="enc-header">
+        <div id="enc-tag" class="panel-kicker">SIGNAL ENCOUNTER</div>
+        <h2 id="enc-title">Encounter Title</h2>
+      </div>
+      <div id="enc-visual" class="enc-visual"></div>
+      <p id="enc-desc" class="enc-desc"></p>
+      <div id="enc-choices" class="enc-choices"></div>
+      <div id="enc-outcome" class="enc-outcome hidden"></div>
+      <div class="modal-foot">
+        <button id="btn-close-encounter" class="btn btn-primary">LEAVE</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- DISCOVERY CODEX MODAL -->
+  <div id="codex-modal" class="modal-backdrop hidden">
+    <div class="modal-window modal-wide glass-panel">
+      <div class="modal-head">
+        <div>
+          <div id="codex-progress" class="panel-kicker">0 ENTRIES</div>
+          <h2>EXPEDITION CODEX &amp; DISCOVERY LOG</h2>
+        </div>
+        <button id="btn-close-codex" class="btn btn-sm">CLOSE [ESC]</button>
+      </div>
+      <div id="codex-tabs" class="codex-tabs"></div>
+      <div id="codex-list" class="codex-list"></div>
+    </div>
+  </div>
+
+  <!-- VICTORY / GAMEOVER MODAL -->
+  <div id="ending-modal" class="modal-backdrop hidden">
+    <div class="modal-window modal-narrow glass-panel ending-card">
+      <span id="ending-badge" class="badge badge-emerald">EXPEDITION VICTORY</span>
+      <h2 id="ending-title">THE SILENT REACH AWAKENS</h2>
+      <p id="ending-desc" class="enc-desc"></p>
+      <div id="ending-stats" class="ending-stats"></div>
+      <div id="ending-actions" class="ending-actions"></div>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFICATIONS -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
