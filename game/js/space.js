@@ -57,6 +57,7 @@ export class SpaceController {
     this.solarFlare = { active: false, phase: 'IDLE', timer: 15, radius: 0, hit: false };
 
     const first = system.bodies[0];
+    const firstIncomplete = system.bodies.find((b) => !this.game.isBodyComplete || !this.game.isBodyComplete(b)) || first;
     if (spawnNearBody && first) {
       // Position ASTRALIS-IV gracefully right near the first planet so the player sees ship + planet + star immediately!
       this.ship.x = first.x - 135;
@@ -64,14 +65,14 @@ export class SpaceController {
       this.ship.vx = 0;
       this.ship.vy = 0;
       this.ship.angle = Math.atan2(first.y - this.ship.y, first.x - this.ship.x);
-      this.selectedBodyId = first.id;
+      this.selectedBodyId = firstIncomplete ? firstIncomplete.id : first.id;
     } else {
       this.ship.x = -320;
       this.ship.y = 260;
       this.ship.vx = 0;
       this.ship.vy = 0;
       this.ship.angle = -0.5;
-      this.selectedBodyId = system.bodies[0]?.id || null;
+      this.selectedBodyId = firstIncomplete ? firstIncomplete.id : (system.bodies[0]?.id || null);
     }
     this.camera.x = this.ship.x + 30;
     this.camera.y = this.ship.y - 15;

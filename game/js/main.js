@@ -202,11 +202,16 @@ class AstralisGame {
 
   ascendToOrbit() {
     if (!this.surface) return;
-    const name = this.surface.body.name;
+    const body = this.surface.body;
+    const name = body.name;
     this.audio.playLanding();
     this.surface = null;
     this.setMode('SPACE');
     this.audio.setMode('SPACE');
+    const nextObj = this.getActiveObjective();
+    if (nextObj && nextObj.targetBody && nextObj.targetBody.id !== body.id) {
+      this.space.selectedBodyId = nextObj.targetBody.id;
+    }
     this.logEvent(`Ascended from ${name} back into orbital flight.`, 'INFO');
     this.ui.showToast('Orbital Insertion Complete', `ASTRALIS-IV back in orbit around ${name}.`, 'cyan');
     this.saveGame();
@@ -217,6 +222,21 @@ class AstralisGame {
     this.audio.playWarpJump();
     this.warpAnim = { active: true, progress: 0, targetSystemId: targetId, swapped: false };
     this.logEvent(`Initiated hyperlane warp jump to ${this.galaxy.systems[targetId].name}...`, 'INFO');
+  }
+
+  isBodyComplete(body) {
+    if (!body) return true;
+    if (body.kind === 'RELAY') {
+      return this.state.relaysDecoded.includes(body.relayIndex);
+    }
+    if (body.kind === 'GATE') {
+      return Boolean(this.state.victoryAchieved);
+    }
+    if (body.kind === 'DERELICT') {
+      return Boolean(body.encounterResolved || body.scanned);
+    }
+    // PLANET or GAS_GIANT: complete once orbital scan finishes (or surface fully explored)
+    return Boolean(body.scanned || body.surfaceFullyExplored);
   }
 
   onBodyScanned(body) {
@@ -255,6 +275,15 @@ class AstralisGame {
       system: this.currentSystem.name,
       text: body.lore || `Orbital spectral analysis complete. Resource rating: ${body.richness}.`,
     });
+
+    // Advance selection immediately for non-landable completed bodies so HUD telemetry tracks next target
+    if (!body.landable && this.isBodyComplete(body)) {
+      const nextObj = this.getActiveObjective();
+      if (nextObj && nextObj.targetBody) {
+        this.space.selectedBodyId = nextObj.targetBody.id;
+      }
+    }
+    this.ui._lastHudTick = 0;
     this.saveGame();
   }
 
@@ -276,6 +305,22 @@ class AstralisGame {
       }
     }
     return [startId];
+  }
+
+  _findNearestRelaySystem() {
+    const relays = this.state.relaysDecoded;
+    let best = null;
+    for (const sys of this.galaxy.systems) {
+      if (sys.id === this.currentSystem.id) continue;
+      const rb = sys.bodies.find((b) => b.kind === 'RELAY' && !relays.includes(b.relayIndex));
+      if (!rb) continue;
+      const path = this._findShortestPath(this.currentSystem.id, sys.id);
+      const hops = Math.max(1, path.length - 1);
+      if (!best || hops < best.hops || (hops === best.hops && rb.relayIndex < best.relayIndex)) {
+        best = { sys, rb, path, hops, relayIndex: rb.relayIndex };
+      }
+    }
+    return best;
   }
 
   getActiveObjective() {
@@ -300,23 +345,26 @@ class AstralisGame {
           targetSystem: this.currentSystem,
           nextHopSystem: null,
           hops: 0,
+          allLocalComplete: false,
           surfaceTargetX: poi.x,
           surfaceTargetLabel: poi.label || 'POI',
           accent: poi.accent || '#c485ff',
           actionLabel: null,
         };
       }
+      surf.body.surfaceFullyExplored = true;
       const dx = Math.round(surf.landerX - surf.rover.x);
       return {
         stepTag: `SURFACE COMPLETE · ${surf.body.name.toUpperCase()}`,
         title: 'Ascend to Orbit',
         detail: Math.abs(dx) < 120
-          ? 'At ASTRALIS-IV Lander. Press [E] to launch back into orbit.'
-          : `Return ${dx >= 0 ? 'EAST' : 'WEST'} (${Math.abs(dx)}m) to ASTRALIS-IV Lander and press [E].`,
+          ? 'All surface POIs complete! At ASTRALIS-IV Lander — press [E] to launch back into orbit.'
+          : `All surface POIs complete! Return ${dx >= 0 ? 'EAST' : 'WEST'} (${Math.abs(dx)}m) to ASTRALIS-IV Lander and press [E].`,
         targetBody: null,
         targetSystem: this.currentSystem,
         nextHopSystem: null,
         hops: 0,
+        allLocalComplete: true,
         surfaceTargetX: surf.landerX,
         surfaceTargetLabel: 'ASTRALIS-IV LANDER',
         accent: '#38e8ff',
@@ -324,144 +372,175 @@ class AstralisGame {
       };
     }
 
-    // Post-victory free exploration
-    if (this.state.victoryAchieved) {
+    // Check Gate first if all 5 Relays are decoded and we are in Aethelgard Terminus
+    if (relayCount >= 5 && !this.state.victoryAchieved) {
+      const gateBody = this.currentSystem.bodies.find((b) => b.kind === 'GATE');
+      if (gateBody) {
+        return {
+          stepTag: 'FINAL OBJECTIVE · ALL 5 RELAYS ACTIVE',
+          title: 'Awaken the Silent Reach Gate',
+          detail: 'Approach the ancient hypergate and press [E] to transmit the 5-Relay Chord.',
+          targetBody: gateBody,
+          targetSystem: this.currentSystem,
+          nextHopSystem: null,
+          hops: 0,
+          allLocalComplete: false,
+          accent: '#ffd66b',
+          actionLabel: 'TRACK TARGET',
+        };
+      }
+    }
+
+    // Collect all remaining UNEXPLORED / UNSCANNED / UNDECODED targets in the current system.
+    // Never include completed bodies (scanned planets/gas giants, explored surfaces, resolved derelicts, decoded relays).
+    const remainingLocal = this.currentSystem.bodies.filter((b) => {
+      if (b.kind === 'GATE' && relayCount < 5) return false;
+      return !this.isBodyComplete(b);
+    });
+
+    // 1. If the ship starts next to unscanned Veridia Prime in Helios Verge, prioritize it first
+    const veridia = this.currentSystem.id === 0
+      ? remainingLocal.find((b) => b.id === 's0_p1' && !b.scanned)
+      : null;
+    if (veridia) {
       return {
-        stepTag: 'SILENT REACH AWAKENED · FREE EXPLORATION',
-        title: 'Explore the Silent Reach',
-        detail: 'All 5 Relays and the Gate are active. Survey remaining worlds and complete the Codex.',
-        targetBody: this.space.getSelectedBody(),
+        stepTag: `SYSTEM SURVEY · ${remainingLocal.length} TARGETS LEFT`,
+        title: `Scan ${veridia.name}`,
+        detail: 'Fly within scan range of Veridia Prime and hold [SPACE] until 100% surveyed.',
+        targetBody: veridia,
         targetSystem: this.currentSystem,
         nextHopSystem: null,
         hops: 0,
-        accent: '#ffd66b',
-        actionLabel: 'STAR MAP [M]',
+        allLocalComplete: false,
+        accent: '#38e8ff',
+        actionLabel: 'TRACK TARGET',
       };
     }
 
-    // Step-by-step opening mission in Helios Verge before Relay #1 is decoded
-    if (this.currentSystem.id === 0 && !relays.includes(0)) {
-      const veridia = this.currentSystem.bodies.find((b) => b.id === 's0_p1');
-      if (veridia && !veridia.scanned) {
-        return {
-          stepTag: 'STEP 1/3 · ACTIVE ORBITAL SCAN',
-          title: 'Scan Veridia Prime',
-          detail: 'Fly within scan range of Veridia Prime and hold [SPACE] until 100% unlocked.',
-          targetBody: veridia,
-          targetSystem: this.currentSystem,
-          nextHopSystem: null,
-          hops: 0,
-          accent: '#38e8ff',
-          actionLabel: 'TRACK TARGET',
-        };
-      }
-      if (veridia && !veridia.visitedSurface) {
-        return {
-          stepTag: 'STEP 2/3 · SURFACE DEPLOYMENT',
-          title: 'Land on Veridia Prime',
-          detail: 'Veridia Prime is unlocked! Approach orbit and press [E] to deploy Pathfinder-2.',
-          targetBody: veridia,
-          targetSystem: this.currentSystem,
-          nextHopSystem: null,
-          hops: 0,
-          accent: '#3ef5a3',
-          actionLabel: 'TRACK TARGET',
-        };
-      }
-      const relay0 = this.currentSystem.bodies.find((b) => b.kind === 'RELAY' && b.relayIndex === 0);
-      if (relay0) {
-        return {
-          stepTag: 'STEP 3/3 · HARMONIC RELAY 1/5',
-          title: 'Decode Harmonic Relay Alpha',
-          detail: 'Follow the waypoint arrow to Relay Alpha and press [E] to align Relay Key #1.',
-          targetBody: relay0,
-          targetSystem: this.currentSystem,
-          nextHopSystem: null,
-          hops: 0,
-          accent: '#c485ff',
-          actionLabel: 'TRACK TARGET',
-        };
-      }
-    }
-
-    // Check if current system has an undecoded Relay
-    const localRelay = this.currentSystem.bodies.find(
-      (b) => b.kind === 'RELAY' && !relays.includes(b.relayIndex),
-    );
+    // 2. If the current system has an undecoded Ancient Harmonic Relay, prioritize it next!
+    const localRelay = remainingLocal.find((b) => b.kind === 'RELAY');
     if (localRelay) {
       return {
         stepTag: `HARMONIC RELAY ${relayCount + 1}/5 · IN SYSTEM`,
         title: `Decode ${localRelay.name}`,
-        detail: localRelay.scanned
-          ? 'Approach within docking range and press [E] to transmit the harmonic key.'
-          : 'Follow waypoint arrow. Hold [SPACE] to scan or press [E] in range to decode.',
+        detail: 'Follow the waypoint arrow to the Relay and press [E] in range to decode the harmonic key.',
         targetBody: localRelay,
         targetSystem: this.currentSystem,
         nextHopSystem: null,
         hops: 0,
+        allLocalComplete: false,
         accent: '#c485ff',
         actionLabel: 'TRACK TARGET',
       };
     }
 
-    // Otherwise locate the nearest system containing an undecoded Relay
+    // 3. Immediately advance to the nearest remaining UNEXPLORED/UNSCANNED target in the current system
+    if (remainingLocal.length > 0) {
+      const sorted = [...remainingLocal].sort(
+        (a, b) => this.space.getEdgeDistance(a) - this.space.getEdgeDistance(b),
+      );
+      const nextBody = sorted[0];
+      const isDerelict = nextBody.kind === 'DERELICT';
+      const isGas = nextBody.kind === 'GAS_GIANT';
+      return {
+        stepTag: `SYSTEM SURVEY · ${remainingLocal.length} UNEXPLORED`,
+        title: isDerelict ? `Investigate ${nextBody.name}` : `Scan ${nextBody.name}`,
+        detail: isDerelict
+          ? `Follow the waypoint arrow to ${nextBody.name}. Hold [SPACE] to scan or press [E] to investigate.`
+          : isGas
+            ? `Approach ${nextBody.name} and hold [SPACE] to complete orbital survey (Fuel Skim unlocked after scan).`
+            : `Approach ${nextBody.name} and hold [SPACE] to complete orbital scan (unlocks Rover Landing [E]).`,
+        targetBody: nextBody,
+        targetSystem: this.currentSystem,
+        nextHopSystem: null,
+        hops: 0,
+        allLocalComplete: false,
+        accent: isDerelict ? '#ffb347' : '#38e8ff',
+        actionLabel: 'TRACK TARGET',
+      };
+    }
+
+    // 4. ALL targets in the current system are COMPLETE!
+    // Never point back to any local body (targetBody = null). Explicitly instruct [M] Open Star Map & warp!
     if (relayCount < 5) {
-      let best = null;
-      for (const sys of this.galaxy.systems) {
-        const rb = sys.bodies.find((b) => b.kind === 'RELAY' && !relays.includes(b.relayIndex));
-        if (!rb) continue;
-        const path = this._findShortestPath(this.currentSystem.id, sys.id);
-        const hops = Math.max(1, path.length - 1);
-        if (!best || hops < best.hops || (hops === best.hops && rb.relayIndex < best.relayIndex)) {
-          best = { sys, rb, path, hops, relayIndex: rb.relayIndex };
-        }
-      }
+      const best = this._findNearestRelaySystem();
       if (best) {
         const nextHop = this.galaxy.systems[best.path[1]] || best.sys;
+        const routeTxt = best.hops === 1
+          ? `warp directly to ${best.sys.name}`
+          : `warp via ${nextHop.name} toward ${best.sys.name}`;
         return {
-          stepTag: `HARMONIC RELAYS ${relayCount}/5 · ${best.hops} HOP${best.hops > 1 ? 'S' : ''}`,
-          title: `Chart Course to ${best.sys.name}`,
-          detail: best.hops === 1
-            ? `Open Star Map [M] and warp to ${best.sys.name} to decode ${best.rb.name}.`
-            : `Open Star Map [M] and jump via ${nextHop.name} toward ${best.sys.name}.`,
-          targetBody: this.space.getSelectedBody(),
+          stepTag: `SYSTEM COMPLETE · ${best.hops} HOP${best.hops > 1 ? 'S' : ''} TO RELAY`,
+          title: `Press [M] Star Map · Warp to ${best.sys.name}`,
+          detail: `All targets in ${this.currentSystem.name} complete! Press [M] Open Star Map and ${routeTxt} to decode ${best.rb.name}.`,
+          targetBody: null,
           targetSystem: best.sys,
           nextHopSystem: nextHop,
           hops: best.hops,
+          allLocalComplete: true,
           accent: '#c485ff',
           actionLabel: 'STAR MAP [M]',
         };
       }
     }
 
-    // All 5 Relays decoded -> Aethelgard Terminus Silent Reach Gate!
-    const gateBody = this.currentSystem.bodies.find((b) => b.kind === 'GATE');
-    if (gateBody) {
+    // 5. All 5 Relays decoded -> warp to Aethelgard Terminus Silent Reach Gate
+    if (!this.state.victoryAchieved) {
+      const terminus = this.galaxy.systems[17];
+      const path = this._findShortestPath(this.currentSystem.id, 17);
+      const hops = Math.max(1, path.length - 1);
+      const nextHop = this.galaxy.systems[path[1]] || terminus;
       return {
-        stepTag: 'FINAL OBJECTIVE · ALL 5 RELAYS ACTIVE',
-        title: 'Awaken the Silent Reach Gate',
-        detail: 'Approach the ancient hypergate and press [E] to transmit the 5-Relay Chord.',
-        targetBody: gateBody,
-        targetSystem: this.currentSystem,
-        nextHopSystem: null,
-        hops: 0,
+        stepTag: `FINAL OBJECTIVE · ${hops} HOP${hops > 1 ? 'S' : ''}`,
+        title: 'Press [M] Star Map · Warp to Aethelgard Terminus',
+        detail: `All 5 Relays decoded! Press [M] Open Star Map and warp via ${nextHop.name} to awaken the Silent Reach Gate.`,
+        targetBody: null,
+        targetSystem: terminus,
+        nextHopSystem: nextHop,
+        hops,
+        allLocalComplete: true,
         accent: '#ffd66b',
-        actionLabel: 'TRACK TARGET',
+        actionLabel: 'STAR MAP [M]',
       };
     }
 
-    const terminus = this.galaxy.systems[17];
-    const path = this._findShortestPath(this.currentSystem.id, 17);
-    const hops = Math.max(1, path.length - 1);
-    const nextHop = this.galaxy.systems[path[1]] || terminus;
+    // 6. Post-victory free exploration: point to nearest system with remaining unscanned targets
+    let bestUnexploredSys = null;
+    for (const sys of this.galaxy.systems) {
+      if (sys.id === this.currentSystem.id) continue;
+      if (sys.bodies.some((b) => !this.isBodyComplete(b))) {
+        const path = this._findShortestPath(this.currentSystem.id, sys.id);
+        const hops = Math.max(1, path.length - 1);
+        if (!bestUnexploredSys || hops < bestUnexploredSys.hops) {
+          bestUnexploredSys = { sys, path, hops };
+        }
+      }
+    }
+    if (bestUnexploredSys) {
+      const nextHop = this.galaxy.systems[bestUnexploredSys.path[1]] || bestUnexploredSys.sys;
+      return {
+        stepTag: 'SILENT REACH AWAKENED · SECTOR COMPLETE',
+        title: `Press [M] Star Map · Warp to ${bestUnexploredSys.sys.name}`,
+        detail: `All targets in ${this.currentSystem.name} complete! Press [M] Open Star Map to chart remaining uncharted worlds.`,
+        targetBody: null,
+        targetSystem: bestUnexploredSys.sys,
+        nextHopSystem: nextHop,
+        hops: bestUnexploredSys.hops,
+        allLocalComplete: true,
+        accent: '#ffd66b',
+        actionLabel: 'STAR MAP [M]',
+      };
+    }
+
     return {
-      stepTag: `FINAL OBJECTIVE · ${hops} HOP${hops > 1 ? 'S' : ''}`,
-      title: 'Jump to Aethelgard Terminus',
-      detail: `All 5 Relays decoded! Open Star Map [M] and route via ${nextHop.name}.`,
-      targetBody: this.space.getSelectedBody(),
-      targetSystem: terminus,
-      nextHopSystem: nextHop,
-      hops,
+      stepTag: 'SILENT REACH AWAKENED · 100% CHARTED',
+      title: 'Sector Fully Charted',
+      detail: 'All 18 star systems and 5 Harmonic Relays are complete. Press [M] Star Map to cruise the Silent Reach.',
+      targetBody: null,
+      targetSystem: this.currentSystem,
+      nextHopSystem: null,
+      hops: 0,
+      allLocalComplete: true,
       accent: '#ffd66b',
       actionLabel: 'STAR MAP [M]',
     };
@@ -527,6 +606,7 @@ class AstralisGame {
           id: b.id,
           scanned: b.scanned,
           visitedSurface: b.visitedSurface,
+          surfaceFullyExplored: Boolean(b.surfaceFullyExplored),
           encounterResolved: b.encounterResolved,
           fuelLeft: b.fuelLeft,
           surfaceMinedIds: b.surfaceMinedIds,
@@ -569,6 +649,7 @@ class AstralisGame {
           b.scanned = bp.scanned;
           b.scanProgress = bp.scanned ? 1 : 0;
           b.visitedSurface = bp.visitedSurface;
+          b.surfaceFullyExplored = Boolean(bp.surfaceFullyExplored);
           b.encounterResolved = bp.encounterResolved;
           b.fuelLeft = bp.fuelLeft;
           b.surfaceMinedIds = bp.surfaceMinedIds || [];
@@ -782,8 +863,10 @@ class AstralisGame {
           stepTag: obj.stepTag,
           title: obj.title,
           detail: obj.detail,
+          targetBodyId: obj.targetBody ? obj.targetBody.id : null,
           targetBodyName: obj.targetBody ? obj.targetBody.name : null,
           targetSystemName: obj.targetSystem ? obj.targetSystem.name : null,
+          allLocalComplete: Boolean(obj.allLocalComplete),
         };
       },
       listBodies: () => this.currentSystem.bodies.map((b) => ({
@@ -794,6 +877,7 @@ class AstralisGame {
         biomeLabel: b.biomeLabel,
         landable: b.landable,
         scanned: b.scanned,
+        complete: this.isBodyComplete(b),
         scanProgress: b.scanProgress,
         edgeDist: Math.round(this.space.getEdgeDistance(b)),
         inScanRange: this.space.isInScanRange(b),

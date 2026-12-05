@@ -351,13 +351,15 @@ export class UIManager {
         const distTxt = obj.surfaceTargetX !== undefined ? `${Math.round(Math.abs(obj.surfaceTargetX - surface.rover.x))}m TO WAYPOINT` : 'SURFACE OPS';
         this.el.objMeta.textContent = distTxt;
         this.el.btnObjFocus.style.display = 'none';
-      } else if (obj.targetBody) {
+      } else if (obj.targetBody && !this.game.isBodyComplete(obj.targetBody)) {
         const od = Math.round(space.getEdgeDistance(obj.targetBody));
         this.el.objMeta.textContent = `${obj.targetBody.name.toUpperCase()} · ${od} km`;
         this.el.btnObjFocus.style.display = 'inline-flex';
         this.el.btnObjFocus.textContent = obj.actionLabel === 'STAR MAP [M]' ? 'MAP [M]' : 'TRACK';
       } else {
-        this.el.objMeta.textContent = obj.hops > 0 ? `${obj.hops} JUMP${obj.hops > 1 ? 'S' : ''} · RELAYS ${state.relaysDecoded.length}/5` : `RELAYS ${state.relaysDecoded.length}/5`;
+        this.el.objMeta.textContent = obj.hops > 0
+          ? `PRESS [M] STAR MAP · ${obj.hops} JUMP${obj.hops > 1 ? 'S' : ''}`
+          : `RELAYS ${state.relaysDecoded.length}/5`;
         this.el.btnObjFocus.style.display = 'inline-flex';
         this.el.btnObjFocus.textContent = 'MAP [M]';
       }
@@ -819,7 +821,16 @@ export class UIManager {
         const idx = Number(btn.getAttribute('data-choice'));
         const choice = enc.choices[idx];
         const resultText = choice.action(this._makeEncounterContext(enc, body));
-        if (body && body.kind !== 'GATE') body.encounterResolved = true;
+        if (body && body.kind !== 'GATE') {
+          body.encounterResolved = true;
+          body.scanned = true;
+          body.scanProgress = 1;
+          const nextObj = this.game.getActiveObjective();
+          if (nextObj && nextObj.targetBody && nextObj.targetBody.id !== body.id) {
+            this.game.space.selectedBodyId = nextObj.targetBody.id;
+          }
+        }
+        this._lastHudTick = 0;
 
         this.game.addCodexEntry({
           id: `enc_${enc.id}`,
