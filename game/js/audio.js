@@ -14,6 +14,8 @@ export class AudioEngine {
     this.thrusterFilter = null;
     this.beamGain = null;
     this.beamOsc = null;
+    this.coronaGain = null;
+    this.coronaOsc = null;
     this.mode = 'SPACE';
   }
 
@@ -136,6 +138,24 @@ export class AudioEngine {
     this.beamGain.connect(this.master);
     this.beamOsc.start(now);
     beamLfo.start(now);
+
+    // Solar corona plasma-scoop harmonic hum
+    this.coronaOsc = this.ctx.createOscillator();
+    this.coronaOsc.type = 'triangle';
+    this.coronaOsc.frequency.setValueAtTime(160, now);
+
+    const coronaFilter = this.ctx.createBiquadFilter();
+    coronaFilter.type = 'bandpass';
+    coronaFilter.frequency.setValueAtTime(420, now);
+    coronaFilter.Q.setValueAtTime(2.4, now);
+
+    this.coronaGain = this.ctx.createGain();
+    this.coronaGain.gain.setValueAtTime(0.0001, now);
+
+    this.coronaOsc.connect(coronaFilter);
+    coronaFilter.connect(this.coronaGain);
+    this.coronaGain.connect(this.master);
+    this.coronaOsc.start(now);
   }
 
   setMode(mode) {
@@ -166,6 +186,14 @@ export class AudioEngine {
     if (active) {
       this.beamOsc.frequency.setTargetAtTime(pitch, now, 0.05);
     }
+  }
+
+  setCorona(level, heat = 0) {
+    if (!this.ready || !this.coronaGain || !this.coronaOsc) return;
+    const now = this.ctx.currentTime;
+    const clamped = Math.max(0, Math.min(1, level));
+    this.coronaGain.gain.setTargetAtTime(clamped > 0.01 ? 0.025 + clamped * 0.085 : 0.0001, now, 0.08);
+    this.coronaOsc.frequency.setTargetAtTime(145 + clamped * 110 + heat * 1.4, now, 0.08);
   }
 
   toggleMute() {
@@ -240,6 +268,17 @@ export class AudioEngine {
   playAlert() {
     this._tone(440, 0.14, 'square', 0.09, 320, 0);
     this._tone(440, 0.14, 'square', 0.09, 320, 0.18);
+  }
+
+  playThermalWarning() {
+    this._tone(620, 0.11, 'sawtooth', 0.07, 460, 0);
+    this._tone(840, 0.13, 'triangle', 0.08, 520, 0.13);
+  }
+
+  playSlingshot() {
+    this._tone(210, 0.48, 'sine', 0.13, 860, 0);
+    this._tone(320, 0.42, 'triangle', 0.11, 1120, 0.06);
+    this._tone(640, 0.34, 'sine', 0.09, 1380, 0.14);
   }
 
   playDamage() {

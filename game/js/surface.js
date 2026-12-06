@@ -352,6 +352,40 @@ export class SurfaceExplorer {
         resolved: scanned.has(`${this.body.id}_monolith`),
         depleted: false,
       });
+
+      // Dramatic crystal spire flanking the Ancient Monolith for high-contrast core-drill harvesting
+      const flankX = monoX - 88;
+      const flankId = `${this.body.id}_f_mono_flank`;
+      feats.push({
+        id: flankId,
+        kind: 'CRYSTAL',
+        x: flankX,
+        y: this.getTerrainY(flankX),
+        hp: 64,
+        maxHp: 64,
+        resourceType: 'isotopes',
+        yieldAmt: 4,
+        scale: 1.38,
+        depleted: mined.has(flankId),
+      });
+    }
+
+    // Flanking crystal spire beside primary Volcanic/Crystalline POI
+    if (this.biomeKey === 'VOLCANIC' || this.biomeKey === 'CRYSTALLINE') {
+      const poiFlankX = poi1X - 92;
+      const poiFlankId = `${this.body.id}_f_poi_flank`;
+      feats.push({
+        id: poiFlankId,
+        kind: 'CRYSTAL',
+        x: poiFlankX,
+        y: this.getTerrainY(poiFlankX),
+        hp: 58,
+        maxHp: 58,
+        resourceType: 'crystals',
+        yieldAmt: 5,
+        scale: 1.32,
+        depleted: mined.has(poiFlankId),
+      });
     }
 
     return feats;
@@ -556,16 +590,24 @@ export class SurfaceExplorer {
         this.game.audio.setBeam(true, 138);
 
         f.hp -= 32 * stats.beamPower * dt;
-        if (Math.random() < 0.65) {
+        // Dynamic incandescent sparks + crystal plasma bursts on drill impact
+        const sparkBurst = Math.random() < 0.9 ? 2 : 1;
+        for (let si = 0; si < sparkBurst; si++) {
+          const awayDir = r.x <= f.x ? -1 : 1;
+          const isHotSpark = Math.random() < 0.62;
           this.particles.push({
             x: f.x + (Math.random() - 0.5) * 14,
-            y: f.y - 18 + (Math.random() - 0.5) * 14,
-            vx: (Math.random() - 0.5) * 120,
-            vy: -40 - Math.random() * 110,
-            color: f.kind === 'CRYSTAL' ? this.biome.crystal : '#ffb347',
-            size: 3.2,
-            life: 0.4,
-            maxLife: 0.4,
+            y: f.y - 22 + (Math.random() - 0.5) * 16,
+            vx: awayDir * (65 + Math.random() * 145) + (Math.random() - 0.5) * 75,
+            vy: -75 - Math.random() * 155,
+            gravity: isHotSpark ? 340 : 120,
+            spark: isHotSpark,
+            color: isHotSpark
+              ? (Math.random() < 0.45 ? '#ffffff' : (Math.random() < 0.55 ? '#ffd66b' : '#38e8ff'))
+              : (f.kind === 'CRYSTAL' ? this.biome.crystal : '#ffb347'),
+            size: isHotSpark ? 2.4 + Math.random() * 1.4 : 3.4 + Math.random() * 1.6,
+            life: isHotSpark ? 0.36 + Math.random() * 0.24 : 0.42,
+            maxLife: 0.6,
           });
         }
 
@@ -656,6 +698,7 @@ export class SurfaceExplorer {
     // 5. Particles & floating telemetry
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
+      if (p.gravity) p.vy += p.gravity * dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.life -= dt;
@@ -918,40 +961,113 @@ export class SurfaceExplorer {
       ctx.restore();
     }
 
-    // 10. Core-Drill Plasma Beam
+    // 10. Core-Drill Plasma Beam (multi-layer ion bloom + oscillating plasma helix + muzzle & impact flares)
     if (this.drillActive && this.drillTarget) {
-      const sx = this.rover.x + this.rover.facing * 20;
+      const sx = this.rover.x + this.rover.facing * 22;
       const sy = this.rover.y - 8;
+      const tx = this.drillTarget.x;
+      const ty = this.drillTarget.y;
+      const dx = tx - sx;
+      const dy = ty - sy;
+      const len = Math.max(1, Math.hypot(dx, dy));
+      const nx = -dy / len;
+      const ny = dx / len;
+      const beamCol = this.biomeKey === 'VOLCANIC' ? '#ffb347' : '#38e8ff';
+
       ctx.save();
-      ctx.strokeStyle = '#38e8ff';
-      ctx.lineWidth = 6 + Math.sin(this.time * 42) * 1.6;
-      ctx.globalAlpha = 0.45;
+      ctx.globalCompositeOperation = 'screen';
+
+      // Wide outer ion halo
+      ctx.strokeStyle = beamCol;
+      ctx.lineWidth = 13 + Math.sin(this.time * 42) * 2.5;
+      ctx.globalAlpha = 0.22;
+      ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(sx, sy);
-      ctx.lineTo(this.drillTarget.x, this.drillTarget.y);
+      ctx.lineTo(tx, ty);
       ctx.stroke();
 
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 2;
-      ctx.globalAlpha = 0.95;
+      // Mid plasma sheath
+      ctx.strokeStyle = '#38e8ff';
+      ctx.lineWidth = 5.5 + Math.sin(this.time * 54) * 1.4;
+      ctx.globalAlpha = 0.62;
       ctx.beginPath();
       ctx.moveTo(sx, sy);
-      ctx.lineTo(this.drillTarget.x, this.drillTarget.y);
+      ctx.lineTo(tx, ty);
       ctx.stroke();
+
+      // Oscillating energy helix wrapping the beam
+      ctx.strokeStyle = '#a8f8ff';
+      ctx.lineWidth = 1.6;
+      ctx.globalAlpha = 0.78;
+      ctx.beginPath();
+      const steps = 18;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const env = Math.sin(t * Math.PI);
+        const wave = Math.sin(t * 16 - this.time * 36) * 5.2 * env;
+        const hx = sx + dx * t + nx * wave;
+        const hy = sy + dy * t + ny * wave;
+        if (i === 0) ctx.moveTo(hx, hy);
+        else ctx.lineTo(hx, hy);
+      }
+      ctx.stroke();
+
+      // Razor white-hot laser core
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.2;
+      ctx.globalAlpha = 0.98;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+
+      // Turret muzzle flare
+      const mf = ctx.createRadialGradient(sx, sy, 1, sx, sy, 14);
+      mf.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+      mf.addColorStop(0.45, 'rgba(56, 232, 255, 0.65)');
+      mf.addColorStop(1, 'rgba(56, 232, 255, 0)');
+      ctx.fillStyle = mf;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 14, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Scorching impact starburst at drill point
+      const impR = 26 + Math.sin(this.time * 38) * 5;
+      const impG = ctx.createRadialGradient(tx, ty, 2, tx, ty, impR);
+      impG.addColorStop(0, 'rgba(255, 255, 255, 0.98)');
+      impG.addColorStop(0.32, 'rgba(255, 224, 130, 0.82)');
+      impG.addColorStop(0.68, 'rgba(56, 232, 255, 0.42)');
+      impG.addColorStop(1, 'rgba(56, 232, 255, 0)');
+      ctx.fillStyle = impG;
+      ctx.beginPath();
+      ctx.arc(tx, ty, impR, 0, Math.PI * 2);
+      ctx.fill();
+
       ctx.restore();
     }
 
     // 11. Articulated 6-Wheel Survey Rover (PATHFINDER-2)
     this._renderRover(ctx);
 
-    // 12. Particles & Float Texts
+    // 12. Particles (ballistic glowing spark streaks & plasma puffs) & Float Texts
     for (const p of this.particles) {
       const a = clamp(p.life / p.maxLife, 0, 1);
-      ctx.fillStyle = p.color;
       ctx.globalAlpha = a;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.size * a, 0, Math.PI * 2);
-      ctx.fill();
+      if (p.spark) {
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = Math.max(1.2, p.size * 0.72 * a);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(p.x - p.vx * 0.045, p.y - p.vy * 0.045);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size * a, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.globalAlpha = 1;
 
@@ -1113,56 +1229,167 @@ export class SurfaceExplorer {
   }
 
   _renderHorizonBodies(ctx, w, h) {
-    const px = w * 0.74 - this.camera.x * 0.015;
-    const py = h * 0.26;
-    const pr = Math.min(w, h) * 0.145;
+    const px = w * 0.72 - this.camera.x * 0.014;
+    const py = h * 0.27;
+    const pr = Math.min(w, h) * 0.175;
+    const atmoRgb = hexToRgb(this.biome.atmo || '#38e8ff');
+    const ringTilt = -0.27;
+
+    const drawRingHalf = (side) => {
+      const a0 = side === 'BACK' ? Math.PI : 0;
+      const a1 = side === 'BACK' ? Math.PI * 2 : Math.PI;
+      ctx.save();
+      ctx.rotate(ringTilt);
+      // Outer dust halo ring
+      ctx.strokeStyle = rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, side === 'BACK' ? 0.18 : 0.28);
+      ctx.lineWidth = pr * 0.16;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pr * 2.38, pr * 0.46, 0, a0, a1);
+      ctx.stroke();
+
+      // Main luminous ice-crystal ring (separated by Cassini division)
+      ctx.strokeStyle = rgbToCss(
+        Math.min(255, atmoRgb.r + 65),
+        Math.min(255, atmoRgb.g + 55),
+        Math.min(255, atmoRgb.b + 45),
+        side === 'BACK' ? 0.34 : 0.56,
+      );
+      ctx.lineWidth = pr * 0.22;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pr * 1.92, pr * 0.37, 0, a0, a1);
+      ctx.stroke();
+
+      // Inner translucent crepe ring
+      ctx.strokeStyle = rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, side === 'BACK' ? 0.20 : 0.36);
+      ctx.lineWidth = pr * 0.11;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pr * 1.48, pr * 0.29, 0, a0, a1);
+      ctx.stroke();
+
+      // Crisp specular highlight rim along front ring edge
+      if (side === 'FRONT') {
+        ctx.strokeStyle = 'rgba(255, 250, 238, 0.36)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, pr * 2.02, pr * 0.39, 0, 0.08, Math.PI - 0.08);
+        ctx.stroke();
+      } else {
+        // Subtle planet umbra shadow cast across rear right ring
+        ctx.strokeStyle = 'rgba(4, 8, 18, 0.55)';
+        ctx.lineWidth = pr * 0.52;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, pr * 1.92, pr * 0.37, 0, Math.PI * 1.56, Math.PI * 1.88);
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
 
     ctx.save();
     ctx.translate(px, py);
 
-    // Back ring
+    // Wide atmospheric corona behind giant horizon planet
     ctx.save();
-    ctx.rotate(-0.24);
-    ctx.strokeStyle = rgbToCss(hexToRgb(this.biome.atmo).r, hexToRgb(this.biome.atmo).g, hexToRgb(this.biome.atmo).b, 0.28);
-    ctx.lineWidth = pr * 0.22;
+    ctx.globalCompositeOperation = 'screen';
+    const aura = ctx.createRadialGradient(0, 0, pr * 0.85, 0, 0, pr * 1.55);
+    aura.addColorStop(0, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.36));
+    aura.addColorStop(0.55, rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.12));
+    aura.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = aura;
     ctx.beginPath();
-    ctx.ellipse(0, 0, pr * 1.85, pr * 0.38, 0, Math.PI, Math.PI * 2);
-    ctx.stroke();
+    ctx.arc(0, 0, pr * 1.55, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
 
-    // Planet disk
-    const pg = ctx.createRadialGradient(-pr * 0.35, -pr * 0.35, pr * 0.1, 0, 0, pr);
-    pg.addColorStop(0, this.biome.palette[3] || '#d9f2e6');
-    pg.addColorStop(0.55, this.biome.palette[1] || '#297a6e');
-    pg.addColorStop(1, 'rgba(6, 12, 24, 0.85)');
-    ctx.fillStyle = pg;
-    ctx.globalAlpha = 0.78;
+    // Back half of multi-band planetary rings
+    drawRingHalf('BACK');
+
+    // Planet sphere with subtle atmospheric cloud bands & dramatic day/night crescent
+    ctx.save();
     ctx.beginPath();
     ctx.arc(0, 0, pr, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.clip();
 
-    // Front ring
+    const pg = ctx.createRadialGradient(-pr * 0.42, -pr * 0.25, pr * 0.08, 0, 0, pr * 1.15);
+    pg.addColorStop(0, this.biome.palette[3] || '#e6f5ff');
+    pg.addColorStop(0.45, this.biome.palette[2] || '#6b5eb8');
+    pg.addColorStop(0.78, this.biome.palette[1] || '#2c2254');
+    pg.addColorStop(1, 'rgba(5, 8, 18, 0.92)');
+    ctx.fillStyle = pg;
+    ctx.globalAlpha = 0.88;
+    ctx.fillRect(-pr, -pr, pr * 2, pr * 2);
+
+    // Tilted gas-band striations
     ctx.save();
-    ctx.rotate(-0.24);
-    ctx.strokeStyle = rgbToCss(hexToRgb(this.biome.atmo).r, hexToRgb(this.biome.atmo).g, hexToRgb(this.biome.atmo).b, 0.42);
-    ctx.lineWidth = pr * 0.22;
+    ctx.rotate(ringTilt);
+    ctx.globalAlpha = 0.16;
+    for (let bi = -3; bi <= 3; bi++) {
+      ctx.fillStyle = bi % 2 === 0 ? '#ffffff' : '#080e1f';
+      ctx.fillRect(-pr * 1.2, bi * pr * 0.24, pr * 2.4, pr * 0.10);
+    }
+    ctx.restore();
+
+    // Crisp dark nightside terminator gradient (star is to the left)
+    const term = ctx.createLinearGradient(-pr * 0.65, -pr * 0.2, pr * 0.88, pr * 0.35);
+    term.addColorStop(0, 'rgba(0,0,0,0)');
+    term.addColorStop(0.55, 'rgba(5, 8, 18, 0.35)');
+    term.addColorStop(1, 'rgba(3, 5, 14, 0.90)');
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = term;
+    ctx.fillRect(-pr, -pr, pr * 2, pr * 2);
+
+    // Sunlit atmospheric Fresnel crescent rim on left limb
+    ctx.globalCompositeOperation = 'screen';
+    ctx.strokeStyle = rgbToCss(atmoRgb.r, atmoRgb.g, atmoRgb.b, 0.78);
+    ctx.lineWidth = 4.5;
     ctx.beginPath();
-    ctx.ellipse(0, 0, pr * 1.85, pr * 0.38, 0, 0, Math.PI);
+    ctx.arc(0, 0, pr - 1.5, Math.PI * 0.65, Math.PI * 1.48);
     ctx.stroke();
     ctx.restore();
+
+    // Front half of multi-band planetary rings
+    drawRingHalf('FRONT');
+
+    // Companion crescent moon hovering near outer ring tip
+    const mx = -pr * 1.55;
+    const my = pr * 0.48;
+    const mr = pr * 0.14;
+    ctx.save();
+    ctx.translate(mx, my);
+    const mg = ctx.createRadialGradient(-mr * 0.38, -mr * 0.2, mr * 0.1, 0, 0, mr);
+    mg.addColorStop(0, '#eef7ff');
+    mg.addColorStop(0.65, '#7c92ad');
+    mg.addColorStop(1, 'rgba(8, 12, 24, 0.9)');
+    ctx.fillStyle = mg;
+    ctx.beginPath();
+    ctx.arc(0, 0, mr, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
 
-    // Distant parent star sun glow
-    const sx = w * 0.22 - this.camera.x * 0.008;
-    const sy = h * 0.2;
-    const sunG = ctx.createRadialGradient(sx, sy, 8, sx, sy, 130);
+    ctx.restore();
+
+    // Distant parent star sun glow + subtle anamorphic flare
+    const sx = w * 0.20 - this.camera.x * 0.008;
+    const sy = h * 0.21;
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const sunG = ctx.createRadialGradient(sx, sy, 6, sx, sy, 165);
     sunG.addColorStop(0, this.system.star.core);
-    sunG.addColorStop(0.25, this.system.star.mid);
+    sunG.addColorStop(0.22, this.system.star.mid);
+    sunG.addColorStop(0.55, rgbToCss(hexToRgb(this.system.star.glow || '#ff9d3b').r, hexToRgb(this.system.star.glow || '#ff9d3b').g, hexToRgb(this.system.star.glow || '#ff9d3b').b, 0.24));
     sunG.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = sunG;
     ctx.beginPath();
-    ctx.arc(sx, sy, 130, 0, Math.PI * 2);
+    ctx.arc(sx, sy, 165, 0, Math.PI * 2);
     ctx.fill();
+
+    // Subtle horizontal lens streak
+    const streak = ctx.createLinearGradient(sx - 180, sy, sx + 180, sy);
+    streak.addColorStop(0, 'rgba(255,255,255,0)');
+    streak.addColorStop(0.5, 'rgba(255, 244, 214, 0.34)');
+    streak.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = streak;
+    ctx.fillRect(sx - 180, sy - 2, 360, 4);
+    ctx.restore();
   }
 
   _renderParallaxRidge(ctx, w, h, factor, baseFrac, amp, color, alpha, freq) {
@@ -1237,6 +1464,83 @@ export class SurfaceExplorer {
         else ctx.lineTo(x, y);
       }
       ctx.stroke();
+    }
+
+    // Dramatic glowing magma fissures (Volcanic) & prismatic harmonic crystal ley-lines (Crystalline)
+    if (this.biomeKey === 'VOLCANIC') {
+      const pulse = 0.72 + 0.28 * Math.sin(this.time * 3.4);
+      const firstFissure = Math.floor(startX / 210) * 210;
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (let fx = firstFissure; fx <= endX + 210; fx += 210) {
+        const baseX = fx + Math.sin(fx * 0.037 + this.body.seed) * 52;
+        if (baseX < startX - 60 || baseX > endX + 60) continue;
+        const gy = this.getTerrainY(baseX);
+        const branchDir = Math.sin(fx * 0.11) >= 0 ? 1 : -1;
+
+        // Molten surface heat glow above crack
+        const glow = ctx.createRadialGradient(baseX, gy + 10, 4, baseX, gy + 10, 56);
+        glow.addColorStop(0, `rgba(255, 145, 42, ${0.42 * pulse})`);
+        glow.addColorStop(0.55, `rgba(255, 68, 24, ${0.18 * pulse})`);
+        glow.addColorStop(1, 'rgba(255, 50, 10, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(baseX, gy + 10, 56, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Jagged glowing lava fissure path
+        const drawCrack = (lw, col) => {
+          ctx.strokeStyle = col;
+          ctx.lineWidth = lw;
+          ctx.beginPath();
+          ctx.moveTo(baseX, gy + 1);
+          ctx.lineTo(baseX + branchDir * 14, gy + 24);
+          ctx.lineTo(baseX - branchDir * 10, gy + 54);
+          ctx.lineTo(baseX + branchDir * 18, gy + 92);
+          ctx.lineTo(baseX + branchDir * 6, gy + 135);
+          ctx.moveTo(baseX + branchDir * 14, gy + 24);
+          ctx.lineTo(baseX + branchDir * 38, gy + 44);
+          ctx.stroke();
+        };
+        drawCrack(7, `rgba(255, 72, 24, ${0.45 * pulse})`);
+        drawCrack(3.2, `rgba(255, 168, 52, ${0.88 * pulse})`);
+        drawCrack(1.3, `rgba(255, 248, 196, ${0.95 * pulse})`);
+      }
+      ctx.restore();
+    } else if (this.biomeKey === 'CRYSTALLINE') {
+      const pulse = 0.65 + 0.35 * Math.sin(this.time * 2.8);
+      const firstVein = Math.floor(startX / 240) * 240;
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (let vx = firstVein; vx <= endX + 240; vx += 240) {
+        const baseX = vx + Math.cos(vx * 0.043 + this.body.seed) * 58;
+        if (baseX < startX - 60 || baseX > endX + 60) continue;
+        const gy = this.getTerrainY(baseX);
+        const dir = Math.cos(vx * 0.09) >= 0 ? 1 : -1;
+
+        const glow = ctx.createRadialGradient(baseX, gy + 18, 4, baseX, gy + 18, 52);
+        glow.addColorStop(0, `rgba(196, 133, 255, ${0.34 * pulse})`);
+        glow.addColorStop(0.55, `rgba(56, 232, 255, ${0.14 * pulse})`);
+        glow.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(baseX, gy + 18, 52, 0, Math.PI * 2);
+        ctx.fill();
+
+        const drawVein = (lw, col) => {
+          ctx.strokeStyle = col;
+          ctx.lineWidth = lw;
+          ctx.beginPath();
+          ctx.moveTo(baseX, gy + 2);
+          ctx.lineTo(baseX + dir * 22, gy + 28);
+          ctx.lineTo(baseX - dir * 8, gy + 66);
+          ctx.lineTo(baseX + dir * 28, gy + 108);
+          ctx.stroke();
+        };
+        drawVein(5.5, `rgba(185, 128, 255, ${0.38 * pulse})`);
+        drawVein(2.0, `rgba(126, 245, 255, ${0.85 * pulse})`);
+      }
+      ctx.restore();
     }
   }
 
@@ -1419,19 +1723,29 @@ export class SurfaceExplorer {
       g.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = g;
       ctx.beginPath();
-      ctx.arc(0, -24 * sc, 48 * sc, 0, Math.PI * 2);
+      ctx.arc(0, -24 * sc, 54 * sc, 0, Math.PI * 2);
       ctx.fill();
 
-      for (const [ox, h, w] of [[-12, 34, 9], [0, 52, 13], [13, 30, 8]]) {
+      for (const [ox, h, w] of [[-15, 38, 10], [-4, 58, 14], [10, 44, 11], [21, 28, 8]]) {
         ctx.fillStyle = col;
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 1.1;
         ctx.beginPath();
         ctx.moveTo(ox * sc - w * 0.5 * sc, 2);
+        ctx.lineTo(ox * sc - w * 0.18 * sc, -h * 0.65 * sc);
         ctx.lineTo(ox * sc, -h * sc);
+        ctx.lineTo(ox * sc + w * 0.25 * sc, -h * 0.58 * sc);
         ctx.lineTo(ox * sc + w * 0.5 * sc, 2);
         ctx.closePath();
         ctx.fill();
+        ctx.stroke();
+
+        // Internal crystalline facet specular ridge
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.58)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(ox * sc, -h * sc);
+        ctx.lineTo(ox * sc - w * 0.08 * sc, 0);
         ctx.stroke();
       }
     } else if (f.kind === 'ORE') {
@@ -1468,26 +1782,105 @@ export class SurfaceExplorer {
         ctx.fill();
       }
     } else if (f.kind === 'MONOLITH') {
-      this._renderPoiBeacon(ctx, f, '#c485ff', 132);
-      ctx.fillStyle = '#18142b';
-      ctx.strokeStyle = f.resolved ? '#3ef5a3' : '#c485ff';
-      ctx.lineWidth = 2.2;
+      const accent = f.resolved ? '#3ef5a3' : (this.biomeKey === 'VOLCANIC' ? '#ff9d47' : '#c485ff');
+      const secCol = f.resolved ? '#7ef9ff' : '#38e8ff';
+      this._renderPoiBeacon(ctx, f, accent, 168);
+
+      // Glowing harmonic ground energy cracks radiating from plinth
+      ctx.save();
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha = 0.55 + 0.3 * Math.sin(this.time * 3.2);
+      ctx.lineWidth = 2;
+      for (const dir of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(dir * 18, 2);
+        ctx.lineTo(dir * 42, 7);
+        ctx.lineTo(dir * 68, 3);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Dual counter-rotating holographic harmonic rings orbiting the monolith
+      ctx.save();
+      ctx.translate(0, -76);
+      ctx.strokeStyle = secCol;
+      ctx.globalAlpha = 0.62;
+      ctx.lineWidth = 1.8;
       ctx.beginPath();
-      ctx.moveTo(-20, 4);
-      ctx.lineTo(-14, -108);
-      ctx.lineTo(0, -124);
-      ctx.lineTo(14, -108);
-      ctx.lineTo(20, 4);
+      ctx.ellipse(0, 0, 54, 15, Math.sin(this.time * 0.9) * 0.24 - 0.18, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha = 0.52;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 42, 12, Math.cos(this.time * 1.1) * 0.26 + 0.22, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Stepped carved obsidian-crystal plinth & main obelisk shaft
+      ctx.fillStyle = '#151226';
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 2.2;
+      ctx.fillRect(-30, -8, 60, 12);
+      ctx.strokeRect(-30, -8, 60, 12);
+
+      const obGrad = ctx.createLinearGradient(-22, -116, 22, 4);
+      obGrad.addColorStop(0, '#271e47');
+      obGrad.addColorStop(0.5, '#141026');
+      obGrad.addColorStop(1, '#0c0a18');
+      ctx.fillStyle = obGrad;
+      ctx.beginPath();
+      ctx.moveTo(-22, -8);
+      ctx.lineTo(-15, -112);
+      ctx.lineTo(15, -112);
+      ctx.lineTo(22, -8);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = f.resolved ? '#3ef5a3' : '#38e8ff';
-      for (let i = 0; i < 4; i++) {
-        ctx.globalAlpha = 0.45 + 0.55 * Math.sin(this.time * 3 + i);
-        ctx.fillRect(-6, -92 + i * 20, 12, 5);
+      // Central harmonic energy conduit & glowing ancient glyphs
+      ctx.strokeStyle = secCol;
+      ctx.lineWidth = 1.6;
+      ctx.globalAlpha = 0.72;
+      ctx.beginPath();
+      ctx.moveTo(0, -106);
+      ctx.lineTo(0, -14);
+      ctx.stroke();
+
+      ctx.fillStyle = secCol;
+      for (let i = 0; i < 5; i++) {
+        ctx.globalAlpha = 0.45 + 0.55 * Math.sin(this.time * 3.6 - i * 0.75);
+        const gw = i % 2 === 0 ? 14 : 9;
+        ctx.fillRect(-gw * 0.5, -98 + i * 18, gw, 4.5);
       }
       ctx.globalAlpha = 1;
+
+      // Floating levitating glowing capstone pyramid hovering above the monolith
+      const hover = Math.sin(this.time * 2.6) * 5;
+      ctx.save();
+      ctx.translate(0, -124 + hover);
+      ctx.fillStyle = '#20183d';
+      ctx.strokeStyle = '#ffffff';
+      ctx.shadowColor = accent;
+      ctx.shadowBlur = 16;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(0, -26);
+      ctx.lineTo(14, 0);
+      ctx.lineTo(-14, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = secCol;
+      ctx.beginPath();
+      ctx.arc(0, -9, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.restore();
     } else if (f.kind === 'CRYO_CORE') {
       // Sub-Glacial Cryo Core Containment Spire
       this._renderPoiBeacon(ctx, f, '#6ef0ff', 112);

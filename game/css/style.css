@@ -338,7 +338,18 @@ kbd {
 }
 
 .res-bar-block {
-  width: 112px;
+  width: 92px;
+}
+
+.res-bar-heat.is-warning .res-bar-head span,
+.res-bar-heat.is-warning .res-bar-head b {
+  color: var(--amber);
+}
+
+.res-bar-heat.is-critical .res-bar-head span,
+.res-bar-heat.is-critical .res-bar-head b {
+  color: var(--danger);
+  text-shadow: 0 0 8px rgba(255, 77, 109, 0.72);
 }
 
 .res-bar-head {
@@ -400,9 +411,17 @@ kbd {
   background: linear-gradient(90deg, #12a86e, #3ef5a3);
   box-shadow: 0 0 10px rgba(62, 245, 163, 0.52);
 }
+.bar-amber {
+  background: linear-gradient(90deg, #d96b18, #ffbe4f);
+  box-shadow: 0 0 10px rgba(255, 179, 71, 0.58);
+}
 .bar-danger {
   background: linear-gradient(90deg, #d9264d, #ff5e7e);
   box-shadow: 0 0 10px rgba(255, 77, 109, 0.58);
+}
+.bar-heat-crit {
+  background: linear-gradient(90deg, #ff521b, #ff385c, #ffd66b);
+  box-shadow: 0 0 14px rgba(255, 92, 54, 0.85);
 }
 
 .btn-view-toggle {

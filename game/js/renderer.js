@@ -364,8 +364,9 @@ export class SpaceRenderer {
     }
     ctx.setLineDash([]);
 
-    // 5. Central Star (or Pulsar / Binary / Singularity)
+    // 5. Central Star (or Pulsar / Binary / Singularity) & Interactive Corona Skim Zone
     this._renderStar(ctx, currentSystem.star, time, space.solarFlare);
+    this._renderCoronaZone(ctx, currentSystem.star, space, time, cam.zoom);
 
     // 5b. Deep-space Comets with anti-solar ion tails
     if (currentSystem.comets && currentSystem.comets.length) {
@@ -454,6 +455,11 @@ export class SpaceRenderer {
       ctx.restore();
     }
 
+    // 11b. Planetary Gravity Slingshot Well & Cyan Gravity-Assist Arc
+    if (space.slingshot && (space.slingshot.active || space.slingshot.arcPoints.length > 1)) {
+      this._renderGravitySlingshot(ctx, space, time, cam.zoom);
+    }
+
     // 12. Space particles (thruster exhaust, mining sparks, scan rings)
     for (const pt of space.particles) {
       const a = clamp(pt.life / pt.maxLife, 0, 1);
@@ -505,6 +511,7 @@ export class SpaceRenderer {
     // 15b. On-Screen Directional Waypoint Arrows (Objective & Selected Target)
     if (game.mode !== 'TITLE') {
       this._renderSpaceWaypoints(ctx, w, h, game);
+      this._renderSpaceTelemetryOverlays(ctx, w, h, space, time, false);
     }
 
     // 16. Warp Jump Hyperspace Streak Effect
@@ -1014,8 +1021,14 @@ export class SpaceRenderer {
       }
     }
 
+    // 6b. Cockpit Corona Plasma-Scoop Particles & Amber Thermal Shimmer
+    this._renderCockpitCoronaEffects(ctx, w, h, space, starProj, time);
+
     // 7. Holographic Canopy Glass Flight HUD (Pitch Ladder, Heading Tape, Target Lock & Steering Chevrons)
     this._renderCockpitGlassHUD(ctx, w, h, game, projectedBodies, hcX, hcY, roll, pitch, focal, obj);
+
+    // 7b. Cockpit Thermal / Corona / Gravity Slingshot Callout Banners
+    this._renderSpaceTelemetryOverlays(ctx, w, h, space, time, true);
 
     // 8. Illuminated High-Tech Diegetic Cockpit Canopy Frame & Bottom Console
     this._renderCockpitConsole(ctx, w, h, game, roll, pitch, obj);
@@ -1408,22 +1421,84 @@ export class SpaceRenderer {
     }
     ctx.restore();
 
-    // Fixed center ship boresight chevron
+    // Fixed center ship boresight & illuminated aerospace targeting reticle
+    const primaryTarget = objBody || selBody;
+    const primaryProj = primaryTarget ? projectedBodies.find((pb) => pb.body.id === primaryTarget.id) : null;
+    const targetAligned = Boolean(primaryProj && Math.hypot(primaryProj.sx - hcX, primaryProj.sy - hcY) < Math.max(54, primaryProj.r * 1.15));
+    const retColor = space.thermalWarning
+      ? '#ff6b4a'
+      : space.coronaSkimming
+        ? '#ffd66b'
+        : targetAligned
+          ? '#3ef5a3'
+          : '#38e8ff';
+
     ctx.save();
     ctx.translate(hcX, hcY);
-    ctx.strokeStyle = 'rgba(56, 232, 255, 0.72)';
-    ctx.lineWidth = 1.6;
+
+    // Outer segmented targeting reticle ring
+    const retR = 30;
+    ctx.strokeStyle = retColor;
+    ctx.globalAlpha = targetAligned ? 0.85 : 0.48;
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i < 4; i++) {
+      const a0 = i * (Math.PI * 0.5) + 0.34;
+      const a1 = (i + 1) * (Math.PI * 0.5) - 0.34;
+      ctx.beginPath();
+      ctx.arc(0, 0, retR, a0, a1);
+      ctx.stroke();
+    }
+
+    // Cardinal precision range tick marks
+    ctx.globalAlpha = 0.72;
+    ctx.lineWidth = 1.4;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      ctx.beginPath();
+      ctx.moveTo(dx * (retR - 5), dy * (retR - 5));
+      ctx.lineTo(dx * (retR + 6), dy * (retR + 6));
+      ctx.stroke();
+    }
+
+    // Inner boresight wings + center lock dot
+    ctx.globalAlpha = 0.92;
+    ctx.strokeStyle = retColor;
+    ctx.shadowColor = retColor;
+    ctx.shadowBlur = targetAligned ? 10 : 6;
+    ctx.lineWidth = 1.7;
     ctx.beginPath();
-    ctx.moveTo(-14, 0);
-    ctx.lineTo(-5, 0);
-    ctx.lineTo(0, 5);
-    ctx.lineTo(5, 0);
-    ctx.lineTo(14, 0);
+    ctx.moveTo(-16, 0);
+    ctx.lineTo(-6, 0);
+    ctx.lineTo(0, 5.5);
+    ctx.lineTo(6, 0);
+    ctx.lineTo(16, 0);
     ctx.stroke();
-    ctx.fillStyle = '#38e8ff';
+
+    if (targetAligned) {
+      // Rotating lock diamond when target is inside reticle
+      ctx.save();
+      ctx.rotate(time * 0.9);
+      ctx.strokeStyle = '#3ef5a3';
+      ctx.lineWidth = 1.25;
+      ctx.strokeRect(-9, -9, 18, 18);
+      ctx.restore();
+    }
+
+    ctx.fillStyle = retColor;
     ctx.beginPath();
-    ctx.arc(0, 0, 1.8, 0, Math.PI * 2);
+    ctx.arc(0, 0, 2.1, 0, Math.PI * 2);
     ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // Subtle plasma-scoop thermal arc around lower reticle when skimming or hot
+    if (space.coronaSkimming || (ship.heat || 0) > 12) {
+      const heatFrac = clamp((ship.heat || 0) / 100, 0, 1);
+      ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = heatFrac >= 0.9 ? '#ff4d6d' : '#ffb347';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(0, 0, retR + 7, Math.PI * 0.72, Math.PI * 0.72 + Math.PI * 0.56 * heatFrac);
+      ctx.stroke();
+    }
     ctx.restore();
 
     // 3. Projected Canopy Target Brackets & Off-Screen Steering Chevrons
@@ -1542,7 +1617,7 @@ export class SpaceRenderer {
     const ship = space.ship;
     const stats = getComputedStats(state.upgrades);
     const res = state.resources;
-    const consoleH = 166;
+    const consoleH = 176;
     const topY = h - consoleH;
     const cx = w * 0.5;
 
@@ -1629,45 +1704,59 @@ export class SpaceRenderer {
     ctx.fillStyle = bounce;
     ctx.fillRect(0, topY - 12, w, consoleH + 12);
 
-    // 3. LEFT MFD: FUEL / THR / HULL Illuminated Telemetry Bars + System LEDs
-    const mfdW = clamp(w * 0.265, 240, 345);
+    // 3. LEFT MFD: FUEL / THR / HULL / HEAT Illuminated Telemetry Bars + System LEDs
+    const mfdW = clamp(w * 0.265, 244, 350);
     const leftX = Math.max(22, cx - 128 - mfdW);
-    const mfdY = topY + 26;
-    const mfdH = consoleH - 38;
+    const mfdY = topY + 24;
+    const mfdH = consoleH - 32;
     this._drawMFDFrame(ctx, leftX, mfdY, mfdW, mfdH, 'VESSEL SYSTEMS · ASTRALIS-IV', '#38e8ff');
 
     const fuelFrac = clamp(res.fuel / Math.max(1, stats.maxFuel), 0, 1);
     const thrFrac = clamp((ship.speed || 0) / Math.max(1, stats.shipMaxSpeed), 0, 1);
     const hullFrac = clamp(res.hull / Math.max(1, stats.maxHull), 0, 1);
+    const heatVal = clamp(ship.heat || 0, 0, 100);
+    const heatFrac = heatVal / 100;
+    const heatColor = heatVal >= 90
+      ? (Math.sin(time * 14) > 0 ? '#ff4d6d' : '#ffb347')
+      : heatVal >= 45
+        ? '#ffb347'
+        : '#38e8ff';
+    const heatText = space.coronaSkimming
+      ? `${Math.round(heatVal)}% SCOOP`
+      : heatVal >= 90
+        ? `${Math.round(heatVal)}% CRIT`
+        : `${Math.round(heatVal)}%`;
 
-    this._drawConsoleBar(ctx, leftX + 14, mfdY + 28, mfdW - 28, 'FUEL', fuelFrac, `${Math.round(res.fuel)}/${stats.maxFuel}`, fuelFrac < 0.22 ? '#ff4d6d' : '#38e8ff');
-    this._drawConsoleBar(ctx, leftX + 14, mfdY + 54, mfdW - 28, 'THR', Math.max(thrFrac, ship.thrust * 0.35), `${Math.round(ship.speed || 0)} m/s`, '#ffb347');
-    this._drawConsoleBar(ctx, leftX + 14, mfdY + 80, mfdW - 28, 'HULL', hullFrac, `${Math.round(res.hull)}/${stats.maxHull}`, hullFrac < 0.3 ? '#ff4d6d' : '#3ef5a3');
+    this._drawConsoleBar(ctx, leftX + 14, mfdY + 22, mfdW - 28, 'FUEL', fuelFrac, `${Math.round(res.fuel)}/${stats.maxFuel}`, fuelFrac < 0.22 ? '#ff4d6d' : '#38e8ff');
+    this._drawConsoleBar(ctx, leftX + 14, mfdY + 45, mfdW - 28, 'THR', Math.max(thrFrac, ship.thrust * 0.35), `${Math.round(ship.speed || 0)} m/s`, space.slingshot && space.slingshot.boostTimer > 0 ? '#38e8ff' : '#ffb347');
+    this._drawConsoleBar(ctx, leftX + 14, mfdY + 68, mfdW - 28, 'HULL', hullFrac, `${Math.round(res.hull)}/${stats.maxHull}`, hullFrac < 0.3 ? '#ff4d6d' : '#3ef5a3');
+    this._drawConsoleBar(ctx, leftX + 14, mfdY + 91, mfdW - 28, 'HEAT', heatFrac, heatText, heatColor);
 
     // Illuminated subsystem LEDs along bottom of Left MFD
     const leds = [
       { label: 'ION', on: ship.thrust > 0.08, col: '#ffb347' },
-      { label: 'SCAN', on: Boolean(space.scanningBodyId), col: '#38e8ff' },
-      { label: 'AUTO', on: Boolean(space.autopilot), col: '#c485ff' },
-      { label: 'SHLD', on: hullFrac > 0.3, col: '#3ef5a3' },
+      { label: 'SCAN', on: Boolean(space.scanningBodyId) || space.scannerOvercharge > 0.2, col: '#38e8ff' },
+      { label: 'SCOOP', on: Boolean(space.coronaSkimming), col: '#ffd66b' },
+      { label: 'SLING', on: Boolean(space.slingshot && (space.slingshot.active || space.slingshot.boostTimer > 0)), col: '#38e8ff' },
+      { label: 'SHLD', on: hullFrac > 0.3 && !space.thermalWarning, col: '#3ef5a3' },
     ];
-    const ledStep = (mfdW - 28) / leds.length;
-    ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const ledStep = (mfdW - 24) / leds.length;
+    ctx.font = '700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'left';
     leds.forEach((led, idx) => {
-      const lx = leftX + 16 + idx * ledStep;
-      const ly = mfdY + 109;
+      const lx = leftX + 14 + idx * ledStep;
+      const ly = mfdY + 124;
       ctx.fillStyle = led.on ? led.col : 'rgba(110, 145, 180, 0.25)';
       if (led.on) {
         ctx.shadowColor = led.col;
         ctx.shadowBlur = 8;
       }
       ctx.beginPath();
-      ctx.arc(lx + 4, ly - 3, 3.3, 0, Math.PI * 2);
+      ctx.arc(lx + 3.5, ly - 3, 3.0, 0, Math.PI * 2);
       ctx.fill();
       ctx.shadowBlur = 0;
       ctx.fillStyle = led.on ? '#e8f6ff' : 'rgba(130, 165, 200, 0.52)';
-      ctx.fillText(led.label, lx + 12, ly);
+      ctx.fillText(led.label, lx + 10, ly);
     });
 
     // 4. CENTER HOLOGRAPHIC 3D TACTICAL RADAR & HORIZON INDICATOR
@@ -1899,8 +1988,8 @@ export class SpaceRenderer {
     ctx.fillText(valueText, x + w, y + 8);
 
     const barX = x;
-    const barY = y + 12;
-    const barH = 8;
+    const barY = y + 11;
+    const barH = 7;
     ctx.fillStyle = 'rgba(18, 34, 58, 0.9)';
     ctx.fillRect(barX, barY, w, barH);
 
@@ -2034,6 +2123,344 @@ export class SpaceRenderer {
     }
     if (selBody && (!objBody || selBody.id !== objBody.id)) {
       drawWaypoint(selBody, '#38e8ff', '', !objBody);
+    }
+  }
+
+  _renderCoronaZone(ctx, star, space, time, zoom) {
+    const { innerR, outerR } = space.getCoronaZone(star);
+    const active = space.coronaSkimming;
+    const shipD = Math.hypot(space.ship.x, space.ship.y);
+    const nearFactor = clamp(1 - (shipD - outerR) / 260, 0.25, 1);
+
+    ctx.save();
+    // Subtle translucent golden-amber corona skimming annulus
+    const grad = ctx.createRadialGradient(0, 0, innerR, 0, 0, outerR);
+    grad.addColorStop(0, `rgba(255, 184, 77, ${active ? 0.22 : 0.10})`);
+    grad.addColorStop(0.65, `rgba(255, 152, 56, ${active ? 0.14 : 0.05})`);
+    grad.addColorStop(1, 'rgba(255, 179, 71, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, outerR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rotating dashed golden outer corona scoop perimeter
+    ctx.save();
+    ctx.rotate(time * 0.06);
+    ctx.strokeStyle = active
+      ? `rgba(255, 214, 107, ${0.72 + 0.18 * Math.sin(time * 8)})`
+      : `rgba(255, 186, 86, ${0.26 + 0.18 * nearFactor})`;
+    ctx.lineWidth = (active ? 2.2 : 1.3) / zoom;
+    ctx.setLineDash([12 / zoom, 8 / zoom]);
+    ctx.beginPath();
+    ctx.arc(0, 0, outerR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Subtle label on top of corona skim perimeter
+    ctx.font = `700 ${Math.max(8, Math.round(9.5 / zoom))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = active ? '#ffd66b' : `rgba(255, 198, 112, ${0.42 + 0.35 * nearFactor})`;
+    ctx.fillText(active ? 'CORONA SKIM ZONE · SCOOPING' : 'CORONA SKIM ZONE · +FUEL', 0, -(outerR + 8 / zoom));
+
+    // Swirling golden plasma-scoop filaments curving from star corona into ship collectors
+    if (active) {
+      const ship = space.ship;
+      const toStar = Math.atan2(-ship.y, -ship.x);
+      const sx = Math.cos(toStar) * (star.radius * 1.05);
+      const sy = Math.sin(toStar) * (star.radius * 1.05);
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = -1; i <= 1; i++) {
+        const midX = (sx + ship.x) * 0.5 + Math.cos(toStar + Math.PI * 0.5) * (i * 26 + Math.sin(time * 7 + i * 2) * 10);
+        const midY = (sy + ship.y) * 0.5 + Math.sin(toStar + Math.PI * 0.5) * (i * 26 + Math.cos(time * 7 + i * 2) * 10);
+        const fg = ctx.createLinearGradient(sx, sy, ship.x, ship.y);
+        fg.addColorStop(0, 'rgba(255, 232, 158, 0.15)');
+        fg.addColorStop(0.55, 'rgba(255, 184, 77, 0.58)');
+        fg.addColorStop(1, 'rgba(255, 246, 200, 0.92)');
+        ctx.strokeStyle = fg;
+        ctx.lineWidth = (i === 0 ? 3.2 : 1.7) / zoom;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.quadraticCurveTo(midX, midY, ship.x, ship.y);
+        ctx.stroke();
+      }
+      // Collector intake corona halo around vessel
+      const halo = ctx.createRadialGradient(ship.x, ship.y, 4, ship.x, ship.y, 34);
+      halo.addColorStop(0, 'rgba(255, 238, 175, 0.55)');
+      halo.addColorStop(0.5, 'rgba(255, 175, 65, 0.24)');
+      halo.addColorStop(1, 'rgba(255, 140, 40, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(ship.x, ship.y, 34, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  _renderGravitySlingshot(ctx, space, time, zoom) {
+    const sl = space.slingshot;
+    const body = sl.body;
+    const pts = sl.arcPoints;
+    const boosted = sl.boostTimer > 0;
+    const alpha = clamp(Math.max(sl.intensity, boosted ? 0.9 : 0), 0.15, 1);
+
+    ctx.save();
+    // Subtle concentric cyan gravity-well contour rings around the assisting planet
+    if (body) {
+      const wellR = space.getGravityWellRadius(body);
+      ctx.strokeStyle = `rgba(56, 232, 255, ${0.22 * alpha})`;
+      ctx.lineWidth = 1.2 / zoom;
+      ctx.setLineDash([7 / zoom, 7 / zoom]);
+      ctx.beginPath();
+      ctx.arc(body.x, body.y, wellR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const periZone = body.radius * 2.1 + 22;
+      ctx.strokeStyle = `rgba(56, 232, 255, ${(boosted ? 0.52 : 0.30) * alpha})`;
+      ctx.lineWidth = 1.4 / zoom;
+      ctx.setLineDash([4 / zoom, 5 / zoom]);
+      ctx.beginPath();
+      ctx.arc(body.x, body.y, periZone, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Crisp cyan gravity-assist hyperbolic trajectory arc
+    if (pts && pts.length > 2) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // Soft cyan outer bloom along arc
+      ctx.strokeStyle = `rgba(56, 232, 255, ${(boosted ? 0.34 : 0.22) * alpha})`;
+      ctx.lineWidth = (boosted ? 9.5 : 6.5) / zoom;
+      ctx.beginPath();
+      pts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.stroke();
+
+      // Core glowing cyan trajectory curve
+      ctx.strokeStyle = boosted ? '#8ef9ff' : '#38e8ff';
+      ctx.shadowColor = '#38e8ff';
+      ctx.shadowBlur = boosted ? 14 : 9;
+      ctx.lineWidth = (boosted ? 2.8 : 2.1) / zoom;
+      ctx.setLineDash([12 / zoom, 6 / zoom]);
+      ctx.lineDashOffset = -(time * 58) / zoom;
+      ctx.beginPath();
+      pts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.shadowBlur = 0;
+
+      // Directional chevrons along the gravity-assist arc
+      for (let i = 5; i < pts.length - 1; i += 6) {
+        const p0 = pts[i - 1];
+        const p1 = pts[i];
+        const ang = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+        ctx.save();
+        ctx.translate(p1.x, p1.y);
+        ctx.rotate(ang);
+        ctx.fillStyle = boosted ? '#ffffff' : '#38e8ff';
+        ctx.beginPath();
+        ctx.moveTo(6.5 / zoom, 0);
+        ctx.lineTo(-4 / zoom, -4 / zoom);
+        ctx.lineTo(-2 / zoom, 0);
+        ctx.lineTo(-4 / zoom, 4 / zoom);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Periapsis marker (PE)
+      if (sl.periapsis) {
+        const pe = sl.periapsis;
+        ctx.fillStyle = '#38e8ff';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.4 / zoom;
+        ctx.beginPath();
+        ctx.arc(pe.x, pe.y, 4.5 / zoom, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.font = `700 ${Math.max(8, Math.round(9.5 / zoom))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#a8f6ff';
+        ctx.fillText(boosted ? 'PE · SLINGSHOT +ΔV' : `PE ${pe.dist} km`, pe.x + 8 / zoom, pe.y - 6 / zoom);
+      }
+      ctx.restore();
+    }
+
+    // Cyan shockwave bow-cone around ship during slingshot boost
+    if (boosted) {
+      const ship = space.ship;
+      ctx.save();
+      ctx.translate(ship.x, ship.y);
+      ctx.rotate(ship.angle);
+      ctx.strokeStyle = `rgba(126, 249, 255, ${clamp(sl.boostTimer / 2.2, 0.2, 0.85)})`;
+      ctx.shadowColor = '#38e8ff';
+      ctx.shadowBlur = 12;
+      ctx.lineWidth = 2.2 / zoom;
+      ctx.beginPath();
+      ctx.arc(4, 0, 22, -1.05, 1.05);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  _renderCockpitCoronaEffects(ctx, w, h, space, starProj, time) {
+    const heat = space.ship.heat || 0;
+    const skimming = space.coronaSkimming;
+    const cx = w * 0.5;
+    const cy = h * 0.44;
+
+    // 1. Subtle golden plasma-scoop particles streaking across cockpit glass toward bow collectors
+    if (skimming || heat > 30) {
+      const count = skimming ? 26 : 10;
+      const intensity = skimming ? Math.max(0.45, space.coronaIntensity) : clamp((heat - 30) / 70, 0.1, 0.55);
+      const srcX = starProj ? clamp(starProj.sx, w * 0.1, w * 0.9) : cx;
+      const srcY = starProj ? clamp(starProj.sy, h * 0.08, h * 0.52) : h * 0.28;
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < count; i++) {
+        const phase = (time * (0.85 + (i % 5) * 0.16) + i * 0.37) % 1;
+        const spreadA = ((i * 2.39996) % (Math.PI * 2));
+        const tx = cx + Math.cos(spreadA) * w * 0.42;
+        const ty = h * 0.86 + Math.sin(spreadA) * 30;
+        const px = lerp(srcX, tx, phase);
+        const py = lerp(srcY, ty, phase * phase) + Math.sin(phase * 6 + i) * 14;
+        const px0 = lerp(srcX, tx, Math.max(0, phase - 0.055));
+        const py0 = lerp(srcY, ty, Math.max(0, (phase - 0.055) * (phase - 0.055))) + Math.sin((phase - 0.055) * 6 + i) * 14;
+        const a = Math.sin(phase * Math.PI) * 0.72 * intensity;
+
+        ctx.strokeStyle = i % 3 === 0
+          ? `rgba(255, 246, 198, ${a})`
+          : `rgba(255, 179, 71, ${a})`;
+        ctx.lineWidth = 1.4 + phase * 1.8;
+        ctx.beginPath();
+        ctx.moveTo(px0, py0);
+        ctx.lineTo(px, py);
+        ctx.stroke();
+
+        ctx.fillStyle = `rgba(255, 232, 160, ${a})`;
+        ctx.beginPath();
+        ctx.arc(px, py, 1.5 + phase * 1.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 2. Warm golden corona glow / Amber cockpit thermal shimmer when heat rises (intense > 90%)
+    if (skimming || heat >= 55) {
+      const warnFactor = heat >= 90
+        ? 0.55 + 0.35 * Math.sin(time * 12)
+        : clamp((heat - 45) / 55, 0.14, 0.38);
+      ctx.save();
+      const vig = ctx.createRadialGradient(cx, cy, Math.min(w, h) * 0.28, cx, cy, Math.max(w, h) * 0.68);
+      vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      vig.addColorStop(0.68, heat >= 90
+        ? `rgba(255, 128, 36, ${0.14 * warnFactor})`
+        : `rgba(255, 184, 77, ${0.10 * warnFactor})`);
+      vig.addColorStop(1, heat >= 90
+        ? `rgba(255, 72, 42, ${0.46 * warnFactor})`
+        : `rgba(255, 156, 48, ${0.26 * warnFactor})`);
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, w, h);
+
+      // Subtle rising thermal heat-shimmer bands when > 90%
+      if (heat >= 90) {
+        ctx.globalCompositeOperation = 'screen';
+        for (let i = 0; i < 6; i++) {
+          const bandY = ((time * 95 + i * 118) % (h - 160));
+          const wave = Math.sin(time * 9 + i * 1.7) * 0.5 + 0.5;
+          ctx.fillStyle = `rgba(255, 165, 62, ${0.045 * wave})`;
+          ctx.fillRect(0, bandY, w, 12);
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  _renderSpaceTelemetryOverlays(ctx, w, h, space, time, isCockpit) {
+    const heat = space.ship.heat || 0;
+    const sl = space.slingshot;
+
+    // Subtle amber thermal edge vignette in Orbital mode when hull heat >= 90%
+    if (!isCockpit && heat >= 90) {
+      const pulse = 0.55 + 0.35 * Math.sin(time * 11);
+      ctx.save();
+      const vig = ctx.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.32, w * 0.5, h * 0.5, Math.max(w, h) * 0.68);
+      vig.addColorStop(0, 'rgba(0,0,0,0)');
+      vig.addColorStop(0.74, `rgba(255, 140, 48, ${0.10 * pulse})`);
+      vig.addColorStop(1, `rgba(255, 68, 48, ${0.36 * pulse})`);
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    }
+
+    // Compact centered tactical callout pills (never overlapping top bar or side cards)
+    let bannerY = isCockpit ? 114 : 84;
+    const drawBanner = (text, sub, accent, bg) => {
+      ctx.save();
+      ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const w1 = ctx.measureText(text).width;
+      ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const w2 = sub ? ctx.measureText(sub).width : 0;
+      const bw = Math.max(w1, w2) + 28;
+      const bh = sub ? 34 : 24;
+      const bx = w * 0.5 - bw * 0.5;
+
+      ctx.fillStyle = bg || 'rgba(6, 14, 28, 0.88)';
+      ctx.strokeStyle = accent;
+      ctx.shadowColor = accent;
+      ctx.shadowBlur = 12;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(bx, bannerY, bw, bh, 6);
+      else ctx.rect(bx, bannerY, bw, bh);
+      ctx.fill();
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      ctx.textAlign = 'center';
+      ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = accent;
+      ctx.fillText(text, w * 0.5, bannerY + 14.5);
+      if (sub) {
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = '#e4f2ff';
+        ctx.fillText(sub, w * 0.5, bannerY + 27.5);
+      }
+      ctx.restore();
+      bannerY += bh + 8;
+    };
+
+    if (heat >= 90) {
+      const flash = Math.sin(time * 13) > 0 ? '#ff4d6d' : '#ffb347';
+      drawBanner(
+        `THERMAL WARNING · HULL HEAT ${Math.round(heat)}%`,
+        heat >= 100 ? 'THERMAL OVERLOAD · HULL TAKING DAMAGE' : 'EXIT SOLAR CORONA BEFORE 100% OVERLOAD',
+        flash,
+        'rgba(34, 10, 12, 0.90)',
+      );
+    } else if (space.coronaSkimming) {
+      drawBanner(
+        `SOLAR CORONA SKIM · +FUEL SCOOP`,
+        `HULL HEAT ${Math.round(heat)}% · SCANNER OVERCHARGED (+65% SPEED)`,
+        '#ffd66b',
+        'rgba(26, 18, 8, 0.86)',
+      );
+    }
+
+    if (sl && sl.calloutTimer > 0) {
+      drawBanner(
+        sl.calloutText || 'GRAVITY SLINGSHOT BOOST',
+        'PERIAPSIS VELOCITY ASSIST ENGAGED (+ΔV)',
+        '#38e8ff',
+        'rgba(6, 20, 34, 0.88)',
+      );
     }
   }
 
@@ -2733,7 +3160,16 @@ export class SpaceRenderer {
       ctx.stroke();
     }
 
-    // Star
+    // Star + Corona Skim Zone ring
+    const coronaOuter = game.space.getCoronaZone(sys.star).outerR * scale;
+    ctx.strokeStyle = game.space.coronaSkimming ? 'rgba(255, 214, 107, 0.85)' : 'rgba(255, 186, 86, 0.36)';
+    ctx.lineWidth = game.space.coronaSkimming ? 1.5 : 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(8, coronaOuter), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
     ctx.fillStyle = sys.star.mid;
     ctx.beginPath();
     ctx.arc(cx, cy, 5, 0, Math.PI * 2);

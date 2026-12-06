@@ -32,6 +32,10 @@ export class UIManager {
       resHullLabel: document.getElementById('res-hull-label'),
       resHull: document.getElementById('res-hull'),
       barHull: document.getElementById('bar-hull'),
+      heatBarBlock: document.getElementById('heat-bar-block'),
+      resHeatLabel: document.getElementById('res-heat-label'),
+      resHeat: document.getElementById('res-heat'),
+      barHeat: document.getElementById('bar-heat'),
       resOre: document.getElementById('res-ore'),
       resCrystals: document.getElementById('res-crystals'),
       resIsotopes: document.getElementById('res-isotopes'),
@@ -346,12 +350,23 @@ export class UIManager {
       this.el.resHull.textContent = `${Math.round(surface.rover.energy)}/${surface.rover.maxEnergy}`;
       this.el.barHull.style.width = `${Math.max(0, Math.min(100, rPct))}%`;
       this.el.barHull.className = 'bar-fill bar-emerald';
+      if (this.el.heatBarBlock) this.el.heatBarBlock.style.display = 'none';
     } else {
       this.el.resHullLabel.textContent = 'HULL';
       const hPct = Math.round((res.hull / stats.maxHull) * 100);
       this.el.resHull.textContent = `${Math.round(res.hull)}/${stats.maxHull}`;
       this.el.barHull.style.width = `${Math.max(0, Math.min(100, hPct))}%`;
       this.el.barHull.className = `bar-fill ${hPct < 30 ? 'bar-danger' : 'bar-emerald'}`;
+      if (this.el.heatBarBlock) {
+        this.el.heatBarBlock.style.display = '';
+        const heatPct = Math.max(0, Math.min(100, Math.round(space.ship.heat || 0)));
+        this.el.resHeat.textContent = space.coronaSkimming ? `${heatPct}% ▲` : `${heatPct}%`;
+        this.el.resHeatLabel.textContent = space.scannerOvercharge > 0.2 ? 'HEAT · OV' : 'HEAT';
+        this.el.barHeat.style.width = `${heatPct}%`;
+        this.el.barHeat.className = `bar-fill ${heatPct >= 90 ? 'bar-heat-crit' : heatPct >= 45 ? 'bar-amber' : 'bar-cyan'}`;
+        this.el.heatBarBlock.classList.toggle('is-warning', heatPct >= 55 && heatPct < 90);
+        this.el.heatBarBlock.classList.toggle('is-critical', heatPct >= 90);
+      }
     }
 
     this.el.resOre.textContent = `${Math.floor(res.ore)}`;

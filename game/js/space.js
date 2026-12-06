@@ -17,6 +17,7 @@ export class SpaceController {
       pitch: 0,
       yawRate: 0,
       speed: 0,
+      heat: 0,
     };
     this.camera = {
       x: 280,
@@ -42,6 +43,26 @@ export class SpaceController {
     this.manualScanHold = false;
     this.solarFlare = { active: false, phase: 'IDLE', timer: 14, radius: 0, hit: false };
     this.damageCooldown = 0;
+    this.coronaSkimming = false;
+    this.coronaIntensity = 0;
+    this.scannerOvercharge = 0;
+    this.thermalWarning = false;
+    this.thermalAlertTimer = 0;
+    this.thermalDamageTimer = 0;
+    this.coronaFloatTimer = 0;
+    this.slingshot = {
+      active: false,
+      bodyId: null,
+      body: null,
+      boostTimer: 0,
+      calloutTimer: 0,
+      calloutText: '',
+      intensity: 0,
+      arcPoints: [],
+      periapsis: null,
+      cooldowns: new Map(),
+      approachState: new Map(),
+    };
   }
 
   enterSystem(system, spawnNearBody = true) {
@@ -59,6 +80,27 @@ export class SpaceController {
     this.ship.pitch = 0;
     this.ship.yawRate = 0;
     this.ship.speed = 0;
+    this.ship.heat = 0;
+    this.coronaSkimming = false;
+    this.coronaIntensity = 0;
+    this.scannerOvercharge = 0;
+    this.thermalWarning = false;
+    this.thermalAlertTimer = 0;
+    this.thermalDamageTimer = 0;
+    this.coronaFloatTimer = 0;
+    this.slingshot = {
+      active: false,
+      bodyId: null,
+      body: null,
+      boostTimer: 0,
+      calloutTimer: 0,
+      calloutText: '',
+      intensity: 0,
+      arcPoints: [],
+      periapsis: null,
+      cooldowns: new Map(),
+      approachState: new Map(),
+    };
 
     const first = system.bodies[0];
     const relays = (this.game.state && this.game.state.relaysDecoded) || [];
@@ -91,8 +133,22 @@ export class SpaceController {
     return Math.max(0, dist(this.ship.x, this.ship.y, body.x, body.y) - body.radius);
   }
 
+  getCoronaZone(star = this.game.currentSystem?.star) {
+    const r = star ? star.radius : 92;
+    return {
+      innerR: r + 48,
+      outerR: Math.round(r * 2.52),
+    };
+  }
+
+  getGravityWellRadius(body) {
+    if (!body || (body.kind !== 'PLANET' && body.kind !== 'GAS_GIANT')) return 0;
+    return body.radius * (body.kind === 'GAS_GIANT' ? 3.35 : 2.95) + 56;
+  }
+
   getScanRange() {
-    return getComputedStats(this.game.state.upgrades).scanRange;
+    const base = getComputedStats(this.game.state.upgrades).scanRange;
+    return this.scannerOvercharge > 0 ? Math.round(base * 1.25) : base;
   }
 
   getInteractRange() {
@@ -274,6 +330,7 @@ export class SpaceController {
       this.camera.zoom = lerp(this.camera.zoom, 0.86, dt * 2);
       this.game.audio.setThrust(0);
       this.game.audio.setBeam(false);
+      this.game.audio.setCorona(0, 0);
       return;
     }
 
@@ -421,40 +478,29 @@ export class SpaceController {
     this.ship.roll = lerp(this.ship.roll, targetRoll, Math.min(1, dt * 6.5));
     this.ship.pitch = lerp(this.ship.pitch, targetPitch, Math.min(1, dt * 6.5));
 
-    // Gentle inertial flight-assist damping
-    const damping = Math.pow(thrusting ? 0.42 : 0.14, dt);
+    // Gentle inertial flight-assist damping (lighter inside planetary gravity wells or slingshot boosts)
+    const inBoost = this.slingshot.boostTimer > 0;
+    const inWell = this.slingshot.active;
+    const damping = Math.pow(inBoost ? 0.78 : (inWell ? 0.62 : (thrusting ? 0.42 : 0.14)), dt);
     this.ship.vx *= damping;
     this.ship.vy *= damping;
 
+    // Planetary Gravity Well Pull & Slingshot Assist
+    this._updateGravitySlingshot(dt, sys, stats);
+
+    const effectiveMaxSpeed = stats.shipMaxSpeed * (this.slingshot.boostTimer > 0 ? 1.58 : 1.0);
     const spd = Math.hypot(this.ship.vx, this.ship.vy);
-    if (spd > stats.shipMaxSpeed) {
-      this.ship.vx = (this.ship.vx / spd) * stats.shipMaxSpeed;
-      this.ship.vy = (this.ship.vy / spd) * stats.shipMaxSpeed;
+    if (spd > effectiveMaxSpeed) {
+      this.ship.vx = (this.ship.vx / spd) * effectiveMaxSpeed;
+      this.ship.vy = (this.ship.vy / spd) * effectiveMaxSpeed;
     }
     this.ship.speed = Math.hypot(this.ship.vx, this.ship.vy);
 
     this.ship.x += this.ship.vx * dt;
     this.ship.y += this.ship.vy * dt;
 
-    // Soft system boundary + gentle star repulsion
-    const distFromStar = Math.hypot(this.ship.x, this.ship.y);
-    const minStarR = sys.star.radius + 54;
-    if (distFromStar < minStarR && distFromStar > 0.1) {
-      const nx = this.ship.x / distFromStar;
-      const ny = this.ship.y / distFromStar;
-      this.ship.x = nx * minStarR;
-      this.ship.y = ny * minStarR;
-      this.ship.vx += nx * 130 * dt;
-      this.ship.vy += ny * 130 * dt;
-      this._applyDamage(8 * dt, 'STELLAR CORONA HEAT');
-    } else if (distFromStar > 1850) {
-      const nx = this.ship.x / distFromStar;
-      const ny = this.ship.y / distFromStar;
-      this.ship.x = nx * 1850;
-      this.ship.y = ny * 1850;
-      this.ship.vx *= 0.5;
-      this.ship.vy *= 0.5;
-    }
+    // Solar Corona Skimming, Thermal Tension & Soft System Boundary
+    this._updateCoronaSkimming(dt, sys, stats);
 
     // Exhaust particles & thruster sound
     this.game.audio.setThrust(this.ship.thrust);
@@ -466,8 +512,8 @@ export class SpaceController {
         y: ey + (Math.random() - 0.5) * 6,
         vx: -Math.cos(this.ship.angle) * 70 + this.ship.vx * 0.3,
         vy: -Math.sin(this.ship.angle) * 70 + this.ship.vy * 0.3,
-        color: '#38e8ff',
-        size: 3.1,
+        color: this.slingshot.boostTimer > 0 ? '#7ef9ff' : '#38e8ff',
+        size: this.slingshot.boostTimer > 0 ? 3.8 : 3.1,
         life: 0.3,
         maxLife: 0.3,
       });
@@ -513,10 +559,269 @@ export class SpaceController {
     this.camera.zoom = lerp(this.camera.zoom, this.camera.targetZoom, Math.min(1, dt * 6));
   }
 
+  _updateCoronaSkimming(dt, sys, stats) {
+    const res = this.game.state.resources;
+    const { innerR, outerR } = this.getCoronaZone(sys.star);
+    const distFromStar = Math.hypot(this.ship.x, this.ship.y);
+
+    // Soft photosphere repulsion & outer system boundary
+    if (distFromStar < innerR && distFromStar > 0.1) {
+      const nx = this.ship.x / distFromStar;
+      const ny = this.ship.y / distFromStar;
+      this.ship.x = nx * innerR;
+      this.ship.y = ny * innerR;
+      this.ship.vx += nx * 165 * dt;
+      this.ship.vy += ny * 165 * dt;
+    } else if (distFromStar > 1850) {
+      const nx = this.ship.x / distFromStar;
+      const ny = this.ship.y / distFromStar;
+      this.ship.x = nx * 1850;
+      this.ship.y = ny * 1850;
+      this.ship.vx *= 0.5;
+      this.ship.vy *= 0.5;
+    }
+
+    this.thermalAlertTimer = Math.max(0, this.thermalAlertTimer - dt);
+    this.thermalDamageTimer = Math.max(0, this.thermalDamageTimer - dt);
+    this.coronaFloatTimer = Math.max(0, this.coronaFloatTimer - dt);
+
+    if (distFromStar <= outerR) {
+      const depth = clamp(1 - (distFromStar - innerR) / Math.max(36, outerR - innerR), 0.14, 1);
+      const wasSkimming = this.coronaSkimming;
+      this.coronaSkimming = true;
+      this.coronaIntensity = lerp(this.coronaIntensity, depth, Math.min(1, dt * 6));
+
+      // Rapidly scoop free fuel & overcharge the quantum scanner
+      const fuelGain = (16 + 24 * depth) * dt;
+      const prevFuel = res.fuel;
+      res.fuel = Math.min(stats.maxFuel, res.fuel + fuelGain);
+      this.scannerOvercharge = Math.min(12, this.scannerOvercharge + (3.2 + 3.4 * depth) * dt);
+
+      // Build Hull HEAT (0-100%)
+      const heatRate = (12 + 26 * depth) * stats.hazardMitigation;
+      this.ship.heat = clamp(this.ship.heat + heatRate * dt, 0, 100);
+
+      if (!wasSkimming && this.coronaFloatTimer <= 0) {
+        this.coronaFloatTimer = 2.4;
+        const msg = prevFuel < stats.maxFuel - 0.5
+          ? 'CORONA SKIM · SCOOPING FUEL + SCAN OVERCHARGE'
+          : 'CORONA SKIM · SCANNER OVERCHARGED';
+        this.addFloatText(this.ship.x, this.ship.y - 26, msg, '#ffd66b');
+      }
+
+      // Plasma-scoop particles streaming from the star corona into the vessel collectors
+      const starDirX = distFromStar > 1 ? -this.ship.x / distFromStar : 1;
+      const starDirY = distFromStar > 1 ? -this.ship.y / distFromStar : 0;
+      if (Math.random() < 0.55 + depth * 0.4) {
+        const spread = (Math.random() - 0.5) * 70;
+        const perpX = -starDirY;
+        const perpY = starDirX;
+        const spawnD = 32 + Math.random() * 56;
+        const px = this.ship.x + starDirX * spawnD + perpX * spread;
+        const py = this.ship.y + starDirY * spawnD + perpY * spread;
+        const toShipX = this.ship.x - px;
+        const toShipY = this.ship.y - py;
+        const toLen = Math.max(1, Math.hypot(toShipX, toShipY));
+        const speed = 130 + depth * 110;
+        this.particles.push({
+          x: px,
+          y: py,
+          vx: (toShipX / toLen) * speed + this.ship.vx * 0.45,
+          vy: (toShipY / toLen) * speed + this.ship.vy * 0.45,
+          color: Math.random() < 0.45 ? '#fff3c4' : (Math.random() < 0.65 ? '#ffb347' : '#ff7b3b'),
+          size: 2.2 + Math.random() * 2.2,
+          life: 0.34 + Math.random() * 0.18,
+          maxLife: 0.52,
+          coronaScoop: true,
+        });
+      }
+      this.game.audio.setCorona(this.coronaIntensity, this.ship.heat);
+    } else {
+      this.coronaSkimming = false;
+      this.coronaIntensity = lerp(this.coronaIntensity, 0, Math.min(1, dt * 4));
+      this.ship.heat = Math.max(0, this.ship.heat - 14.5 * dt);
+      this.scannerOvercharge = Math.max(0, this.scannerOvercharge - dt);
+      this.game.audio.setCorona(0, this.ship.heat);
+    }
+
+    // Thermal tension: > 90% triggers warning shimmer/audio; 100% inflicts thermal hull damage
+    this.thermalWarning = this.ship.heat >= 90;
+    if (this.thermalWarning && this.thermalAlertTimer <= 0) {
+      this.thermalAlertTimer = 1.15;
+      this.game.audio.playThermalWarning();
+    }
+    if (this.ship.heat >= 100 && this.thermalDamageTimer <= 0) {
+      this.thermalDamageTimer = 0.72;
+      this._applyDamage(6 * stats.hazardMitigation, 'CORONA THERMAL OVERLOAD');
+    }
+  }
+
+  _updateGravitySlingshot(dt, sys, stats) {
+    const sl = this.slingshot;
+    sl.boostTimer = Math.max(0, sl.boostTimer - dt);
+    sl.calloutTimer = Math.max(0, sl.calloutTimer - dt);
+    for (const [id, cd] of sl.cooldowns.entries()) {
+      if (cd - dt <= 0) sl.cooldowns.delete(id);
+      else sl.cooldowns.set(id, cd - dt);
+    }
+
+    let activeBody = null;
+    let bestInfluence = 0;
+
+    for (const b of sys.bodies) {
+      if (b.kind !== 'PLANET' && b.kind !== 'GAS_GIANT') continue;
+      const wellR = this.getGravityWellRadius(b);
+      const dx = b.x - this.ship.x;
+      const dy = b.y - this.ship.y;
+      const d = Math.hypot(dx, dy);
+
+      if (d < wellR && d > 1) {
+        const nx = dx / d;
+        const ny = dy / d;
+        const safeD = Math.max(b.radius + 18, d);
+        const massFactor = (b.kind === 'GAS_GIANT' ? 22500 : 14500) * (b.radius / 42);
+        const pull = clamp(massFactor / (safeD * safeD * 0.042 + 45), 14, 155);
+
+        // Apply orbital gravitational pull toward planet
+        this.ship.vx += nx * pull * dt;
+        this.ship.vy += ny * pull * dt;
+
+        // Soft upper-atmosphere safety bounce so gravity never traps ship inside core
+        const minOrbitR = b.radius + 16;
+        if (d < minOrbitR) {
+          this.ship.x = b.x - nx * minOrbitR;
+          this.ship.y = b.y - ny * minOrbitR;
+          const vRadIn = this.ship.vx * nx + this.ship.vy * ny;
+          if (vRadIn > 0) {
+            this.ship.vx -= nx * vRadIn * 1.35;
+            this.ship.vy -= ny * vRadIn * 1.35;
+          }
+        }
+
+        const influence = clamp(1 - (d - b.radius) / Math.max(30, wellR - b.radius), 0.1, 1);
+        if (influence > bestInfluence) {
+          bestInfluence = influence;
+          activeBody = b;
+        }
+
+        // Periapsis slingshot detection: grazing close tangentially past closest approach
+        const vRad = this.ship.vx * nx + this.ship.vy * ny; // > 0 approaching, <= 0 receding
+        const tx = -ny;
+        const ty = nx;
+        const vTanSigned = this.ship.vx * tx + this.ship.vy * ty;
+        const vTan = Math.abs(vTanSigned);
+        const periZone = b.radius * 2.35 + 34;
+
+        const prev = sl.approachState.get(b.id) || { wasApproaching: false, minD: Infinity };
+        if (d < prev.minD) prev.minD = d;
+        if (vRad > 8) prev.wasApproaching = true;
+
+        const readyForAssist = !sl.cooldowns.has(b.id)
+          && d <= periZone
+          && vTan >= 36
+          && ((prev.wasApproaching && vRad <= 12) || (d <= b.radius * 1.75 + 22 && vTan >= 58));
+
+        if (readyForAssist) {
+          // Deliver crisp slingshot velocity burst along tangential exit vector
+          const dirSign = vTanSigned >= 0 ? 1 : -1;
+          const exitX = tx * dirSign * 0.92 - nx * 0.39;
+          const exitY = ty * dirSign * 0.92 - ny * 0.39;
+          const exitLen = Math.max(0.01, Math.hypot(exitX, exitY));
+          const boostDelta = b.kind === 'GAS_GIANT' ? 215 : 175;
+          this.ship.vx += (exitX / exitLen) * boostDelta;
+          this.ship.vy += (exitY / exitLen) * boostDelta;
+          this.ship.angle = Math.atan2(this.ship.vy, this.ship.vx);
+
+          sl.boostTimer = 2.8;
+          sl.calloutTimer = 3.0;
+          sl.calloutText = b.kind === 'GAS_GIANT'
+            ? `GRAVITY SLINGSHOT BOOST · ${b.name.toUpperCase()}`
+            : `GRAVITY SLINGSHOT BOOST · ${b.name.toUpperCase()}`;
+          sl.bodyId = b.id;
+          sl.body = b;
+          sl.cooldowns.set(b.id, 5.5);
+          prev.wasApproaching = false;
+
+          this.emitRadarPulse(b.x, b.y, b.radius + 95, '#38e8ff');
+          this.spawnParticles(this.ship.x, this.ship.y, 18, '#38e8ff', 140, 3.2, 0.55);
+          this.addFloatText(this.ship.x, this.ship.y - 26, 'GRAVITY SLINGSHOT BOOST!', '#38e8ff');
+          this.game.audio.playSlingshot();
+        }
+        sl.approachState.set(b.id, prev);
+      } else {
+        sl.approachState.delete(b.id);
+      }
+    }
+
+    if (activeBody) {
+      sl.active = true;
+      sl.bodyId = activeBody.id;
+      sl.body = activeBody;
+      sl.intensity = lerp(sl.intensity, bestInfluence, Math.min(1, dt * 8));
+      this._computeSlingshotArc(activeBody, stats);
+    } else if (sl.boostTimer > 0 && sl.body) {
+      sl.active = true;
+      sl.intensity = lerp(sl.intensity, 0.65, Math.min(1, dt * 4));
+      this._computeSlingshotArc(sl.body, stats);
+    } else {
+      sl.active = false;
+      sl.intensity = lerp(sl.intensity, 0, Math.min(1, dt * 5));
+      if (sl.intensity < 0.04) {
+        sl.arcPoints = [];
+        sl.periapsis = null;
+        sl.bodyId = null;
+        sl.body = null;
+      }
+    }
+  }
+
+  _computeSlingshotArc(body, stats) {
+    const sl = this.slingshot;
+    const pts = [];
+    let px = this.ship.x;
+    let py = this.ship.y;
+    let vx = this.ship.vx;
+    let vy = this.ship.vy;
+    const spd = Math.hypot(vx, vy);
+    if (spd < 28) {
+      vx = Math.cos(this.ship.angle) * Math.max(120, stats.shipMaxSpeed * 0.55);
+      vy = Math.sin(this.ship.angle) * Math.max(120, stats.shipMaxSpeed * 0.55);
+    }
+
+    const massFactor = (body.kind === 'GAS_GIANT' ? 26000 : 17500) * (body.radius / 42);
+    const stepDt = 0.075;
+    let minD = Infinity;
+    let periPt = null;
+    pts.push({ x: px, y: py });
+
+    for (let i = 0; i < 30; i++) {
+      const dx = body.x - px;
+      const dy = body.y - py;
+      const d = Math.hypot(dx, dy);
+      if (d < body.radius + 10) break;
+      const nx = dx / d;
+      const ny = dy / d;
+      const pull = clamp(massFactor / (d * d * 0.04 + 42), 18, 220);
+      vx += nx * pull * stepDt;
+      vy += ny * pull * stepDt;
+      px += vx * stepDt;
+      py += vy * stepDt;
+      pts.push({ x: px, y: py });
+      if (d < minD) {
+        minD = d;
+        periPt = { x: px, y: py, dist: Math.round(d - body.radius) };
+      }
+    }
+
+    sl.arcPoints = pts;
+    sl.periapsis = periPt;
+  }
+
   _updateScanAndMining(dt, spaceHeld, mouse, stats) {
     const sys = this.game.currentSystem;
     const res = this.game.state.resources;
     const activeScanInput = spaceHeld || this.manualScanHold;
+    const effectiveScanRange = this.getScanRange();
     this.beamActive = false;
     this.beamTargetPos = null;
     this.miningTarget = null;
@@ -534,7 +839,7 @@ export class SpaceController {
         nearestBodyD = d;
         nearestBody = b;
       }
-      if (!b.scanned && d <= stats.scanRange && d < nearestUnscannedD) {
+      if (!b.scanned && d <= effectiveScanRange && d < nearestUnscannedD) {
         nearestUnscannedD = d;
         nearestUnscanned = b;
       }
@@ -570,7 +875,8 @@ export class SpaceController {
       this.game.audio.setBeam(false);
       this.scanningBodyId = scanTarget.id;
       this.selectedBodyId = scanTarget.id;
-      const rate = 0.68 * stats.scanSpeed;
+      const overchargeMult = this.scannerOvercharge > 0 ? 1.65 : 1.0;
+      const rate = 0.68 * stats.scanSpeed * overchargeMult;
       scanTarget.scanProgress = Math.min(1, scanTarget.scanProgress + rate * dt);
 
       this.scanPingTimer -= dt;

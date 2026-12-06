@@ -152,6 +152,9 @@ class AstralisGame {
     }
     this.mode = newMode;
     this.ui.syncModeVisibility(newMode);
+    if (newMode !== 'SPACE') {
+      this.audio.setCorona(0, 0);
+    }
     if (newMode !== 'SPACE' && newMode !== 'SURFACE') {
       this.audio.setThrust(0);
       this.audio.setBeam(false);
@@ -880,6 +883,11 @@ class AstralisGame {
         relaysDecoded: [...this.state.relaysDecoded],
         codexCount: this.state.codex.length,
         ship: { ...this.space.ship },
+        coronaSkimming: this.space.coronaSkimming,
+        scannerOvercharge: Number(this.space.scannerOvercharge.toFixed(2)),
+        thermalWarning: this.space.thermalWarning,
+        slingshotActive: this.space.slingshot.active,
+        slingshotBoost: Number(this.space.slingshot.boostTimer.toFixed(2)),
         rover: this.surface ? { ...this.surface.rover, biome: this.surface.body.biomeKey } : null,
         selectedBodyId: this.space.selectedBodyId,
         scanningBodyId: this.space.scanningBodyId,
